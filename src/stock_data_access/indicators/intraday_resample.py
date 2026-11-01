@@ -143,21 +143,29 @@ def resample_ashare_intraday(
         lows = [_to_float(row.get("low")) for row in members]
         high_vals = [value for value in highs if value is not None]
         low_vals = [value for value in lows if value is not None]
+        amount_vals = [
+            value
+            for value in (_to_float(row.get("amount")) for row in members)
+            if value is not None
+        ]
         first = members[0]
         last = members[-1]
-        out.append(
-            {
-                "symbol": first.get("symbol"),
-                "trade_date": f"{ymd}{label:04d}",
-                "open": _to_float(first.get("open")),
-                "high": max(high_vals) if high_vals else _to_float(first.get("high")),
-                "low": min(low_vals) if low_vals else _to_float(first.get("low")),
-                "close": _to_float(last.get("close")),
-                "volume": sum(_bar_volume(row) for row in members),
-                "is_partial": is_partial,
-                "source_bars": len(members),
-            }
-        )
+        record = {
+            "symbol": first.get("symbol"),
+            "trade_date": f"{ymd}{label:04d}",
+            "open": _to_float(first.get("open")),
+            "high": max(high_vals) if high_vals else _to_float(first.get("high")),
+            "low": min(low_vals) if low_vals else _to_float(first.get("low")),
+            "close": _to_float(last.get("close")),
+            "volume": sum(_bar_volume(row) for row in members),
+            "is_partial": is_partial,
+            "source_bars": len(members),
+        }
+        # Omit when no source bar carried amount, so the API/chart can tell
+        # "not collected" from a real zero-turnover bucket.
+        if amount_vals:
+            record["amount"] = sum(amount_vals)
+        out.append(record)
     return out
 
 

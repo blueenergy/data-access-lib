@@ -38,6 +38,7 @@ def _day_1m(ymd: str, *, close_start: float = 10.0, incomplete_last: int = 0):
                 "low": close - 0.05,
                 "close": close,
                 "volume": 100,
+                "amount": 1000.0,
             }
         )
     return rows
@@ -76,6 +77,7 @@ def test_full_day_30m_eight_closed_bars():
     assert first["open"] == 10.0
     assert first["close"] == 10.0 + 29 * 0.01
     assert first["volume"] == 3000
+    assert first["amount"] == 30000.0
 
 
 def test_full_day_60m_session_not_clock_hours():
@@ -88,6 +90,14 @@ def test_full_day_60m_session_not_clock_hours():
     ]
     assert all(row["is_partial"] is False for row in bars)
     assert all(row["source_bars"] == 60 for row in bars)
+
+
+def test_amount_omitted_when_source_lacks_it():
+    rows = _day_1m("20260907")
+    for row in rows:
+        row.pop("amount")
+    bars = resample_ashare_intraday(rows, "30m")
+    assert all("amount" not in row for row in bars)
 
 
 def test_lunch_1m_is_not_merged_across_sessions():
