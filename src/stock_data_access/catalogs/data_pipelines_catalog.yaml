@@ -688,6 +688,68 @@ pipelines:
         channels: [webhook, data_pulse]
         "on": [repair_failed, still_violated]
 
+  - id: dragon_tiger_sync
+    label: 龙虎榜
+    job_status_key: dragon_tiger_sync
+    group: layer0
+    depends_on: []
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "Supercronic 工作日 19:10 → daily_market_sync.sh dragon_tiger（top_list + top_inst，--days 3 幂等自愈；T 日盘后公布）"
+    freshness:
+      database: quant_data
+      collection: top_list
+      field: trade_date
+      field_kind: date_string
+    contract:
+      # 龙虎榜是 T 日盘后公布的数据，T+1 竞价前可用；两表按 trade_date
+      # delete+insert 幂等（top_inst 的“机构专用”不是唯一键）。
+      source: tushare
+      storage: { database: quant_data, collection: top_list, date_field: trade_date, symbol_field: ts_code }
+      window: { start: "20150105", end: rolling }
+      sla: { max_lag_trading_days: 1, min_coverage_pct: 99.0, min_symbols_latest_day: 0 }
+      on_violation:
+        auto_repair: true
+        repair_task: run_dragon_tiger_sync
+        repair_args: ["--start", "{start}", "--end", "{end}", "--type", "daily"]
+        max_repair_window_days: 30
+      alert:
+        channels: [webhook, data_pulse]
+        "on": [repair_failed, still_violated]
+
+  - id: hm_list_sync
+    label: 游资名录
+    job_status_key: hm_list_sync
+    group: layer0
+    depends_on: []
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "Supercronic 周日 19:30 → daily_market_sync.sh hm_list（Tushare hm_list 快照）"
+    freshness:
+      database: quant_data
+      collection: hm_list
+      field: updated_at
+      field_kind: datetime
+    contract:
+      source: tushare
+      storage:
+        database: quant_data
+        collection: hm_list
+      completeness:
+        kind: snapshot
+        min_docs: 100
+      window:
+        start: "20150105"   # snapshot 模型不使用，占位以通过解析
+        end: rolling
+      sla: {}
+      on_violation:
+        auto_repair: true
+        repair_task: run_dragon_tiger_sync
+        repair_args: ["--type", "hm_list"]
+      alert:
+        channels: [webhook, data_pulse]
+        "on": [repair_failed, still_violated]
+
   - id: earnings_sync
     label: 业绩数据
     job_status_key: earnings_sync
