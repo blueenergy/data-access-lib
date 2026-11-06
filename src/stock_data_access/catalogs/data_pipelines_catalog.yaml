@@ -331,6 +331,9 @@ pipelines:
       # reconciler 每晚把 20100104-20100330 当缺口去补，命令 exit 0 / written 0 被判成
       # "repaired"，累积到 repair_streak_alert（默认 3 次）误告警。
       window: { start: "20100331", end: rolling }
+      # 两融为交易所 T+1 发布：近 1 个交易日不算缺口，避免 reconciler 每晚去补
+      # 一个上游还没有的日期（会累积成 "safety net backfilled N times" 误报）。
+      publication_lag_trading_days: 1
       sla: { max_lag_trading_days: 2, min_coverage_pct: 95.0, min_symbols_latest_day: 0 }
       on_violation:
         auto_repair: true
