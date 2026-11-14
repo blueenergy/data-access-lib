@@ -691,6 +691,33 @@ pipelines:
         channels: [webhook, data_pulse]
         "on": [repair_failed, still_violated]
 
+  - id: cyq_chips_sync
+    label: 筹码分布明细（自选+持仓）
+    job_status_key: cyq_chips_sync
+    group: layer0
+    depends_on: []
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "Supercronic 工作日 21:45 → daily_market_sync.sh cyq_chips（自选+持仓 A 股逐票，最近 10 日历日幂等；cyq_chips 不支持裸 trade_date）"
+    freshness:
+      database: quant_data
+      collection: cyq_chips
+      field: trade_date
+      field_kind: date_string
+    contract:
+      source: tushare
+      storage: { database: quant_data, collection: cyq_chips, date_field: trade_date, symbol_field: symbol }
+      window: { start: "20180102", end: rolling }
+      sla: { max_lag_trading_days: 2, min_coverage_pct: 90.0, min_symbols_latest_day: 0 }
+      on_violation:
+        auto_repair: true
+        repair_task: run_cyq_chips_sync
+        repair_args: ["--days", "10"]
+        max_repair_window_days: 30
+      alert:
+        channels: [webhook, data_pulse]
+        "on": [repair_failed, still_violated]
+
   - id: dragon_tiger_sync
     label: 龙虎榜
     job_status_key: dragon_tiger_sync
