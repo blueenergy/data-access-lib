@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+from datetime import datetime, timedelta
 from typing import List
 from .mongo_context import get_db
 
@@ -87,3 +88,28 @@ def get_market_trading_dates(start_date: str, end_date: str, market: str = "A") 
         if d:
             uniq.add(str(d).replace("-", "")[:8])
     return sorted(uniq)
+
+
+MIN_TRADING_DAYS_PER_MONTH = 10
+
+
+def is_trading_day(date_str: str, *, trading_dates=None) -> bool:
+    """Whether ``date_str`` is an open A-share session.
+
+    Asks about the surrounding month rather than the single date: an
+    unanswerable single date (source outage) is indistinguishable from a
+    holiday, and the dangerous direction is dropping a real session. A real
+    month always holds trading days; a short answer is treated as a source
+    problem and falls back to the weekday guess.
+    """
+    dt = datetime.strptime(str(date_str), "%Y%m%d")
+    window_start = (dt - timedelta(days=15)).strftime("%Y%m%d")
+    window_end = (dt + timedelta(days=15)).strftime("%Y%m%d")
+    calendar = trading_dates or get_trading_dates
+    try:
+        days = set(calendar(window_start, window_end))
+    except Exception:
+        return dt.weekday() < 5
+    if len(days) >= MIN_TRADING_DAYS_PER_MONTH:
+        return str(date_str) in days
+    return dt.weekday() < 5

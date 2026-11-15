@@ -55,3 +55,17 @@ def test_catalog_includes_hk_us_pipelines():
     for key in ("hk_basic", "hk_tradecal", "hk_daily", "us_basic", "us_tradecal"):
         assert key in ids
     assert "us_daily" not in ids  # unpaid; not scheduled
+
+
+def test_is_trading_day_uses_window_and_weekday_fallback(monkeypatch):
+    import stock_data_access.calendar as cal
+
+    days = [f"202601{n:02d}" for n in range(5, 16)]  # 11 days >= MIN_TRADING_DAYS_PER_MONTH
+    monkeypatch.setattr(cal, "get_trading_dates", lambda start, end: days)
+    assert cal.is_trading_day("20260115") is True
+    assert cal.is_trading_day("20260116") is False
+
+    monkeypatch.setattr(cal, "get_trading_dates", lambda *args, **kwargs: [])
+    # 2026-01-30 is a Friday, 2026-01-31 a Saturday.
+    assert cal.is_trading_day("20260130") is True
+    assert cal.is_trading_day("20260131") is False
