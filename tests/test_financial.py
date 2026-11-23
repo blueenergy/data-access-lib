@@ -194,12 +194,26 @@ def test_rd_exp_falls_back_to_income_statement():
     assert record["rd_expense"] == 10.0
 
 
-def test_rd_exp_prefers_indicator_when_present():
+def test_rd_exp_prefers_income_statement_over_cumulative_indicator():
     db = _db()
     _seed_period(db, "20250630", "20250820", 1000.0, 300.0, 50.0)
     db["financial_income"].update_one(
         {"end_date": "20250630"}, {"$set": {"rd_exp": 10.0}}
     )
+    db["financial_indicator"].update_one(
+        {"end_date": "20250630"}, {"$set": {"rd_exp": 20.0}}
+    )
+
+    record = FinancialDataAccess(db).get_financial_data("000001", periods=1)
+
+    # the indicator value is cumulative/YTD; the income value is the quarter
+    assert record["rd_exp"] == 10.0
+    assert record["rd_expense"] == 10.0
+
+
+def test_rd_exp_falls_back_to_indicator_when_income_missing():
+    db = _db()
+    _seed_period(db, "20250630", "20250820", 1000.0, 300.0, 50.0)
     db["financial_indicator"].update_one(
         {"end_date": "20250630"}, {"$set": {"rd_exp": 20.0}}
     )

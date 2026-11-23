@@ -285,11 +285,12 @@ class FinancialDataAccess:
         attr_p = _num(inc.get("n_income_attr_p")) if inc else None
         hybrid_profit = dt_source if dt_source is not None else attr_p
 
-        # ``fina_indicator.rd_exp`` stopped covering most 2024+ reports while
-        # ``financial_income.rd_exp`` still does. Fall back to the income
-        # statement so the growth factor's TTM block is not dropped for a
-        # missing indicator field.
-        rd_exp = (indicator.get("rd_exp") if indicator else None) or (inc.get("rd_exp") if inc else None)
+        # ``fina_indicator.rd_exp`` is cumulative/YTD (Q2 = H1, Q4 = full year)
+        # and is null for Q1/Q3; ``financial_income.rd_exp`` is the single
+        # quarter the growth factor sums over four quarters. Prefer the income
+        # statement and only fall back to the indicator when it is absent --
+        # summing cumulative values would overstate the TTM.
+        rd_exp = (inc.get("rd_exp") if inc else None) or (indicator.get("rd_exp") if indicator else None)
 
         end_date = _coalesce_report_end_date(inc, bs, cf, indicator)
         record = {
