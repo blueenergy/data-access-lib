@@ -285,6 +285,12 @@ class FinancialDataAccess:
         attr_p = _num(inc.get("n_income_attr_p")) if inc else None
         hybrid_profit = dt_source if dt_source is not None else attr_p
 
+        # ``fina_indicator.rd_exp`` stopped covering most 2024+ reports while
+        # ``financial_income.rd_exp`` still does. Fall back to the income
+        # statement so the growth factor's TTM block is not dropped for a
+        # missing indicator field.
+        rd_exp = (indicator.get("rd_exp") if indicator else None) or (inc.get("rd_exp") if inc else None)
+
         end_date = _coalesce_report_end_date(inc, bs, cf, indicator)
         record = {
             "symbol": symbol,
@@ -306,8 +312,8 @@ class FinancialDataAccess:
             "quick_ratio": indicator.get("quick_ratio") if indicator else None,
             "ebitda": indicator.get("ebitda") if indicator else None,
             "ebit": indicator.get("ebit") if indicator else None,
-            "rd_exp": indicator.get("rd_exp") if indicator else None,
-            "rd_expense": indicator.get("rd_exp") if indicator else None,  # growth_scorer alias
+            "rd_exp": rd_exp,
+            "rd_expense": rd_exp,  # growth_scorer alias
             "fcff": indicator.get("fcff") if indicator else None,
             "fcfe": indicator.get("fcfe") if indicator else None,
             # YoY / QoQ 增速（累计报告期同比）

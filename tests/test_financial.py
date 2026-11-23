@@ -179,3 +179,31 @@ def test_valuation_data_uses_latest_trade_date_as_of():
 
 def test_valuation_data_missing_returns_empty_dict():
     assert FinancialDataAccess(_db()).get_valuation_data("000001") == {}
+
+
+def test_rd_exp_falls_back_to_income_statement():
+    db = _db()
+    _seed_period(db, "20250630", "20250820", 1000.0, 300.0, 50.0)
+    db["financial_income"].update_one(
+        {"end_date": "20250630"}, {"$set": {"rd_exp": 10.0}}
+    )
+
+    record = FinancialDataAccess(db).get_financial_data("000001", periods=1)
+
+    assert record["rd_exp"] == 10.0
+    assert record["rd_expense"] == 10.0
+
+
+def test_rd_exp_prefers_indicator_when_present():
+    db = _db()
+    _seed_period(db, "20250630", "20250820", 1000.0, 300.0, 50.0)
+    db["financial_income"].update_one(
+        {"end_date": "20250630"}, {"$set": {"rd_exp": 10.0}}
+    )
+    db["financial_indicator"].update_one(
+        {"end_date": "20250630"}, {"$set": {"rd_exp": 20.0}}
+    )
+
+    record = FinancialDataAccess(db).get_financial_data("000001", periods=1)
+
+    assert record["rd_exp"] == 20.0
