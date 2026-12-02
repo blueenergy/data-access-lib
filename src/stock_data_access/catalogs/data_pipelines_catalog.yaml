@@ -31,7 +31,8 @@ pipelines:
 
   - id: stock_info
     label: 股票基础信息
-    job_status_key: stock_info
+    # run_stock_info_sync records job_status/pipeline_tasks under stock_info_sync.
+    job_status_key: stock_info_sync
     group: layer0
     depends_on: []
     trigger_on_complete: false   # 偶发更新（上市/退市），保持 cron 独立调度
@@ -45,7 +46,7 @@ pipelines:
       collection: job_status
       field: completed_at
       field_kind: datetime
-      filter: { job_type: stock_info }
+      filter: { job_type: stock_info_sync }
     # ── Data contract: reference snapshot ──────────────────────────────────────
     # stock_info is the listed-universe reference other contracts depend on
     # (e.g. financial_sync's per-period coverage). It is a full snapshot, not a
@@ -267,7 +268,9 @@ pipelines:
 
   - id: index_constituents
     label: 指数成分股
-    job_status_key: index_constituents
+    # run_index_constituents_sync records job_status/pipeline_tasks under
+    # index_constituents_sync.
+    job_status_key: index_constituents_sync
     group: layer0
     depends_on: []
     trigger_on_complete: false   # 月末调仓，保持 cron 独立调度
@@ -276,7 +279,8 @@ pipelines:
     freshness:
       database: quant_data
       collection: index_constituents
-      field: trade_date
+      # Snapshot docs carry update_date (YYYYMMDD), not trade_date.
+      field: update_date
       field_kind: date_string
 
   - id: index_dailybasic
