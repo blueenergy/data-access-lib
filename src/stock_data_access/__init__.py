@@ -23,6 +23,17 @@ from .pipeline_catalog import (
 	catalog_path,
 	load_pipeline_catalog,
 )
+from .metrics_catalog import (
+	REGISTRY_ENV_VAR,
+	registry_path,
+	load_metrics_registry,
+	load_metrics_catalog,
+	validate_metrics_registry,
+	validate_metrics_catalog,
+	metric_index,
+	find_metric,
+	resolve_metric,
+)
 from .board_lots import (
 	STAR_MIN_ORDER_SHARES,
 	DEFAULT_LOT_SIZE,

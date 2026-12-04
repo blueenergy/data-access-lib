@@ -1,0 +1,869 @@
+# trading_metrics.yaml — 交易/研究口径注册表（LLM 与 MCP 读口的唯一口径源）
+#
+# 目的：把散落在 prompt、代码常量、catalog、vault 里的「指标怎么算」收拢成
+# 一份机器可读、可校验、可版本化的资产。不是数据管道 catalog：
+#   - data_pipelines_catalog.yaml 管「数据到没到」（source/storage/completeness/SLA）
+#   - trading_metrics.yaml       管「指标怎么算」（定义/分母/维度/约束/标准）
+#
+# 使用约定：
+#   1. 任何指标引用必须先按 name 或 aliases 归一到本表的规范名；
+#   2. 比率/均值类指标默认不可加，上卷必须回到分子/分母重算；
+#   3. 缺失值不得按 0 处理，先看 status / quality / as_of；
+#   4. deprecated_aliases 只用于告警，不得静默解析为指标。
+#
+# 结构参考 OntoRaison AOL metrics（facts / dimensions / derivedFrom /
+# guidance / judgedBy + standards），裁剪为 Mongo + Python 运行时。
+
+schema_version: 1
+registry: trading.metrics
+updated: "2026-12-04"
+owner: trading
+description: A 股量化系统常用指标口径注册表
+
+conventions:
+  timezone: Asia/Shanghai
+  trading_calendar: SSE
+  date_format: YYYYMMDD
+  missing_policy: "缺失一律保留 null，不得按 0 处理；先看 quality/as_of"
+  ratio_policy: "比率/均值/排名不可加；上卷到更粗粒度必须回到分子/分母重算"
+  source_policy: "优先引用 source_of_truth 的 MCP 工具；无 MCP 时按 code 路径查实现"
+
+metrics:
+
+  # ─────────────────────────────── 指数 ───────────────────────────────
+
+  - name: index_close
+    display_name: 指数收盘点位
+    aliases: [指数收盘, 指数收盘价, index close]
+    category: index
+    status: active
+    unit: 点
+    definition: |
+      指数收盘点位。取自本地 quant_data.index_prices 的 close，不使用外部实时行情。
+      close 是指数点位，不复权、不含分红再投资；指数收益率只能用收盘点位相除，
+      不能用宽基 ETF 价格当指数代理（ETF 有跟踪误差、费用与折溢价）。
+    formula: |
+      return_t = close_t / close_prev - 1
+      前一交易日由交易日历确定，不按自然日；停牌/缺行时 return 为 null。
+    facts:
+      - source: quant_data.index_prices
+        kind: mongo_collection
+        fields: [ts_code, trade_date, close]
+        filters: ["ts_code = 请求的指数代码"]
+    dimensions:
+      - name: ts_code
+      - name: trade_date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: false
+      denominator: null
+      as_of: trade_date
+    quality:
+      - "每个指数独立取最近 N 个交易日；无数据代码进入 missing，不得用 0 或邻近日期填充"
+      - "公共日期轴按各指数实际交易日对齐；某指数缺行时该日值为 null"
+    standards: []
+    source_of_truth:
+      mcp_tool: index_kline
+      code: quantFinance/routers/hermes_quant_tools.py
+    caveats:
+      - "index_prices 是本地落库数据，盘中不是实时；最新交易日以库内为准"
+      - "指数收益是价格收益，不是全收益指数"
+    deprecated_aliases: []
+
+  - name: index_pe_csindex
+    display_name: 指数官方 PE（中证指数）
+    aliases: [中证指数PE, 指数估值PE, index pe csindex]
+    category: index
+    status: active
+    unit: 倍
+    definition: |
+      中证指数官网发布的指数 PE，落在 quant_data.index_csindex_pe_daily。
+      覆盖 Tushare index_dailybasic 不含的指数（如中证 2000 932000.CSI）。
+      上游原始字段名为 peg，但值是 PE，不是 PEG。
+    formula: "直接取 pe 字段；不做二次计算"
+    facts:
+      - source: quant_data.index_csindex_pe_daily
+        kind: mongo_collection
+        fields: [index_code, trade_date, pe]
+        filters: ["index_code = 请求的指数代码"]
+    dimensions:
+      - name: index_code
+      - name: trade_date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: false
+      denominator: null
+      as_of: trade_date
+    quality:
+      - "只覆盖该表已有指数的代码；无数据代码进入 missing"
+      - "与 Tushare index_dailybasic 的 PE 口径可能略有差异，不能把两个来源的序列拼接"
+    standards: []
+    source_of_truth:
+      mcp_tool: index_valuation
+      code: quantFinance/routers/hermes_quant_tools.py
+    caveats:
+      - "上游字段名叫 peg，不要误读为 PEG 指标"
+      - "指数 PE 的分母是指数成分股整体盈利，不是单只股票 PE"
+    deprecated_aliases: []
+
+  - name: market_pe_all_a
+    display_name: 全A（自算）PE-TTM
+    aliases: [全APE, 全A市盈率, market pe alla]
+    category: index
+    status: active
+    unit: 倍
+    definition: |
+      全A（自算）市值加权调和 TTM PE，ts_code=ALLA.WI，method=cap_harmonic_ttm。
+      仅纳入 pe_ttm > 0 且 total_mv > 0 的沪深 A 股；亏损股（pe_ttm <= 0）不计入
+      分子/分母，单独计入 n_loss；PE 缺失计入 n_missing。
+      universe=sh_sz_a，不含北交所；名字叫「全A」但实际是沪深 A。
+    formula: |
+      pe_ttm = Σ total_mv / Σ (total_mv / pe_ttm)
+      有效估值样本占比 coverage = n_used / n_universe；coverage < 0.5 时该日不可信。
+    facts:
+      - source: quant_data.market_pe_daily
+        kind: mongo_collection
+        fields: [ts_code, trade_date, pe_ttm, total_mv, n_universe, n_used, n_loss, n_missing, method, universe]
+        filters: ["ts_code = ALLA.WI"]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: true
+      denominator: "Σ(total_mv / pe_ttm)，仅正 PE 样本"
+      as_of: trade_date
+    quality:
+      - "coverage = n_used / n_universe；低于 0.5 判为不可信，不得引用当日 PE"
+      - "正常日 coverage 约 70%（亏损股 Tushare 给 null），历史中位数约 86%"
+    standards:
+      - name: min_coverage
+        definition: "n_used / n_universe >= 0.5；否则 status=untrusted"
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tasks/run_market_pe_aggregate.py
+      mcp_tool: market_stats_overview
+    caveats:
+      - "不是中证全指 000985 官方 PE，不能与 index_pe_csindex 拼接"
+      - "不含北交所；不要用它代表含北交所的全市场估值"
+      - "Tushare 当日未发布 PE/PB 时 coverage 可能为 0，必须让 job_status 报出来，不能静默写 null"
+    deprecated_aliases: []
+
+  # ─────────────────────────── 涨跌家数 / 市场宽度 ───────────────────────────
+
+  - name: market_advance_decline
+    display_name: 涨跌家数
+    aliases: [涨跌家数, 上涨下跌家数, advance decline, breadth]
+    category: breadth
+    status: active
+    unit: 家
+    definition: |
+      正常交易股票中的上涨/下跌/平盘家数。normal universe 过滤：
+      list_status=L、未退市、name 不含 ST、上市满 250 个交易日（按交易日历计）。
+      total_normal 为该 universe 的行数，不是全市场股票数。
+    formula: |
+      pct_chg > 0  -> advances
+      pct_chg < 0  -> declines
+      pct_chg 缺失 -> 用 close vs prev_close 判定
+      unchanged = total_normal - advances - declines（含恰好持平）
+    facts:
+      - source: quant_data.market_breadth_daily
+        kind: mongo_collection
+        fields: [trade_date, advances, declines, unchanged, total_normal]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: false
+      denominator: total_normal
+      as_of: trade_date
+    quality:
+      - "new_high_pct / new_low_pct 的分母是 total_normal，不是 eligible 数；52 周窗口不足的股票跳过新高新低判定"
+      - "同一交易日内 advances + declines + unchanged = total_normal"
+    standards: []
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tools/risk_scanner/breadth_signals.py
+      mcp_tool: market_regime_breadth
+    caveats:
+      - "total_normal 已剔除 ST、次新（上市未满 250 交易日）、退市与当日无行情的股票"
+      - "不要把它当全市场 5000+ 只股票的总数"
+    deprecated_aliases: []
+
+  - name: market_net_advance_ratio
+    display_name: 净涨跌比率（McClellan 输入）
+    aliases: [净涨跌比率, net advance ratio]
+    category: breadth
+    status: active
+    unit: 比例点
+    definition: |
+      比率调整后的净涨跌比率，是 McClellan Oscillator 的输入。
+    formula: |
+      net_advance_ratio = (advances - declines) / (advances + declines) * 1000
+      分母为 0 时取 0；取值区间约 [-1000, 1000]。
+    facts:
+      - source: derived from market_breadth_daily
+        kind: derived
+        fields: [trade_date, advances, declines]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: [market_advance_decline]
+    constraints:
+      additive: false
+      positive_only: false
+      denominator: "advances + declines"
+      as_of: trade_date
+    quality: []
+    standards: []
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tools/risk_scanner/breadth_signals.py
+      mcp_tool: market_regime_breadth
+    caveats:
+      - "这是 McClellan 的输入，不是涨跌家数本身；不要与 advances - declines 混用"
+    deprecated_aliases: []
+
+  - name: market_mcclellan
+    display_name: McClellan 振荡指标
+    aliases: [MCL, McClellan, mcclellan oscillator]
+    category: breadth
+    status: active
+    unit: 指标点
+    definition: |
+      Ratio-adjusted McClellan Oscillator：EMA19(net_advance_ratio) - EMA39，
+      另附 9 日信号线 mcl_ma9 与历史分位 pct_rank_to_date。
+    formula: |
+      mcl = EMA19(net_advance_ratio) - EMA39(net_advance_ratio)
+      mcl_ma9 = rolling_mean(mcl, 9, min_periods=1)
+      mcl_pct_rank_to_date = expanding percentile rank of mcl
+      signal：pct_rank>=90 overbought；<=10 oversold；mcl<0 weak；否则 healthy
+    facts:
+      - source: derived from market_breadth_daily
+        kind: derived
+        fields: [trade_date, advances, declines, mcl, mcl_ma9, mcl_pct_rank_to_date]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: [market_net_advance_ratio]
+    constraints:
+      additive: false
+      positive_only: false
+      min_history: 40
+      as_of: trade_date
+    quality:
+      - "至少需要 slow+1 = 40 行历史（EMA39 预热），不足时返回 null 并写 warning"
+    standards:
+      - name: mcl_signal
+        definition: "pct_rank>=90 overbought；<=10 oversold；mcl<0 weak；否则 healthy"
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tools/risk_scanner/breadth_signals.py
+      mcp_tool: market_regime_breadth
+    caveats:
+      - "signal 是规则分档，不是预测；不要把它当买卖信号"
+    deprecated_aliases: []
+
+  - name: market_yang_spectrum
+    display_name: 阴阳谱（MA5 上方占比）
+    aliases: [阴阳谱, 阳谱, yang spectrum, above ma5 ratio]
+    category: breadth
+    status: active
+    unit: ratio（0–1）
+    definition: |
+      收盘价站上 MA5 的股票占有效股票的比例。有效股票指当日有 close 与 volume、
+      且 MA5 可计算的股票；不额外剔除 ST/次新。
+      yang_spectrum = above_ma_count / total_stocks；yin_spectrum = 1 - yang_spectrum。
+    formula: |
+      yang = above_ma_count / total_stocks
+      yin  = 1 - yang
+    facts:
+      - source: quant_data.market_spectrum
+        kind: mongo_collection
+        fields: [trade_date, ma_period, granularity, yang_spectrum, yin_spectrum, total_stocks, above_ma_count, below_ma_count]
+        filters: ["ma_period = 5", "granularity = daily"]
+      - source: quant_data.market_spectrum_realtime_daily
+        kind: mongo_collection
+        fields: [trade_date, yang_spectrum, yin_spectrum, total_stocks, coverage_ratio]
+        filters: ["granularity = daily_realtime"]
+    dimensions:
+      - name: trade_date
+      - name: granularity
+        values: [daily, daily_realtime]
+      - name: ma_period
+        values: [5]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: true
+      denominator: total_stocks
+      as_of: trade_date
+    quality:
+      - "目前只有 ma_period=5 有数据；请求其他周期会返回空并带 notice"
+      - "盘中序列必须看 coverage_ratio / coverage_ratio_min，覆盖率不足时不能当全市场宽度"
+      - "日频为盘后数据；盘中与日频不可混拼成一条序列"
+    standards: []
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tasks/sentiment_analyzer.py
+      mcp_tool: market_spectrum
+    caveats:
+      - "分母是有效股票数（有行情且 MA5 可算），不是 total_normal；不要与涨跌家数的分母互换"
+    deprecated_aliases: []
+
+  # ─────────────────────────────── 成交额 ───────────────────────────────
+
+  - name: market_turnover_amount
+    display_name: 全市场股票成交额
+    aliases: [成交额, 两市成交额, market turnover, stock turnover]
+    category: turnover
+    status: active
+    unit: 亿元
+    definition: |
+      A 股五个板块的股票成交额合计，不含 ETF。口径为 end-of-day 行，
+      排除盘中快照 source（miniqmt / tushare_rt_k / eastmoney_snapshot 等）；
+      当日未完成同步则跳过，不记半日。
+      派生：turnover_ratio = stock_total / mean(前 20 行 stock_total)，窗口 20，
+      比较均值不含当日；不足 20 行返回 null。
+    formula: |
+      stock_total = sh + sz + cx + star + bse
+      turnover_ratio = stock_total_t / mean(stock_total_{t-20..t-1})
+    facts:
+      - source: quant_data.market_turnover_daily
+        kind: mongo_collection
+        fields: [trade_date, stock_total, sh, sz, cx, star, bse, stock_count, etf_total, etf_equity, etf_bond, etf_money, etf_count, etf_available]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: true
+      additive_scope: "stock_total 在五个板块间可加；ETF 是独立序列，不得并入 stock_total"
+      positive_only: true
+      denominator: null
+      as_of: trade_date
+    quality:
+      - "etf_available=false 表示 ETF 数据缺失，不是 0；不要把缺失的 ETF 当 0 计入"
+      - "stock_count 用于核对覆盖；盘中对比必须用 market_turnover_intraday 并按时点 profile 归一"
+    standards: []
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tasks/run_market_turnover_daily.py
+      code_aux: quantFinance/services/market_turnover.py
+    caveats:
+      - "单位是亿元，不是元"
+      - "ETF 与股票成交额是并排比较的两条序列，不能相加成『全市场成交额』"
+    deprecated_aliases: []
+
+  # ─────────────────────────────── 北向 ───────────────────────────────
+
+  - name: northbound_turnover
+    display_name: 北向成交额
+    aliases: [北向成交额, northbound turnover, north turnover]
+    deprecated_aliases: [北向净流入, 北向净买入, north_money, north_net_flow]
+    category: northbound
+    status: active
+    unit: 亿元
+    definition: |
+      北向资金当日成交额（买卖双向合计），不是净流入/净买入。
+      来自 Tushare moneyflow_hsgt 的 north_money 字段；Tushare 原始单位百万元，
+      系统换算为亿元时除以 100。
+      2024-08-19 起港交所不再披露北向净买入，north_money 已改为成交额口径。
+    formula: |
+      northbound_amount_yi = north_money / 100
+    facts:
+      - source: tushare.moneyflow_hsgt
+        kind: external_api
+        fields: [trade_date, north_money]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: false
+      sign_meaningful: false
+      as_of: trade_date
+    quality:
+      - "2024-08-19 前后不可比；历史序列在此日发生口径切换"
+      - "代码展示用 abs(north_money)/100 只是排版；不得把符号解读为净流入/流出"
+    standards: []
+    source_of_truth:
+      code: quantAnalyzer/src/quant_analyzer/services/market_analyzer.py
+      mcp_tool: market_summary
+      note: "market_summary 返回 LLM 叙事，不含原始序列；原始取数在 _fetch_capital_flow_data"
+    caveats:
+      - "禁止把本指标称作或当作「北向净流入」；需要净流入请查 northbound_net_flow（unavailable）"
+      - "单位换算：north_money 百万元 → 亿元 /100"
+    deprecated_aliases_note: "「北向净流入」「north_net_flow」不得静默解析到本指标；解析器默认拒绝"
+
+  - name: northbound_holding_ratio
+    display_name: 北向持股比例
+    aliases: [北向持股比例, 沪深股通持股比例, northbound holding ratio]
+    category: northbound
+    status: active
+    unit: "%"
+    definition: |
+      沪深股通（北向）持有某只 A 股的股数占总股本/流通股本的比例。
+      来自 Tushare hk_hold 的 ratio 字段；vol 为持股数量（股）。
+      2024-08 起北向持股明细改为季度披露（季末采样），此前为日频。
+    formula: "直接取 ratio；vol 为持股数量（股）"
+    facts:
+      - source: quant_data.hk_hold
+        kind: mongo_collection
+        fields: [ts_code, trade_date, vol, ratio, exchange]
+        filters: ["ts_code 过滤为 A 股代码"]
+    dimensions:
+      - name: ts_code
+      - name: trade_date
+        granularity: [day, quarter]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: true
+      denominator: "总股本/流通股本（Tushare hk_hold 口径）"
+      as_of: trade_date
+    quality:
+      - "2024-08 起为季度快照；季末数据约 10 天发布滞后（SNAPSHOT_GRACE_DAYS=10）"
+      - "ratio 是持股快照比例，不是当日资金流"
+    standards: []
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tasks/run_hk_hold_sync.py
+      code_aux: quantFinance/routers/stock_workbench.py
+    caveats:
+      - "hk_hold 同时含北向 A 股与南向港股；按 ts_code 过滤 A 股，不要混算"
+      - "不能把 ratio 的季度变化当作每日北向净流入"
+    deprecated_aliases: []
+
+  - name: northbound_net_flow
+    display_name: 北向净流入（不可用）
+    aliases: [北向净买入, northbound net flow]
+    category: northbound
+    status: unavailable
+    unit: 亿元
+    definition: |
+      北向资金净买入/净流入。2024-08-19 起港交所不再披露该口径，
+      系统没有可信的日频净流入序列。
+      不得用 north_money（成交额）替代，也不得用 hk_hold 持股比例的变化推算。
+    formula: null
+    facts: []
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: false
+      as_of: null
+    quality:
+      - "unavailable_since: 2024-08-19"
+    standards: []
+    source_of_truth:
+      code: quantAnalyzer/src/quant_analyzer/services/market_analyzer.py
+      note: "同文件注释明确 north_money 已改为成交额口径"
+    caveats:
+      - "唯一可用的北向指标是 northbound_turnover（成交额）和 northbound_holding_ratio（季度持股比例）"
+      - "任何声称有日频北向净流入的数据源，先核对口径再引用"
+    deprecated_aliases: []
+
+  # ─────────────────────────────── 两融 ───────────────────────────────
+
+  - name: margin_balance
+    display_name: 两融余额
+    aliases: [两融余额, 融资融券余额, 两融, margin balance, rzrqye]
+    category: margin
+    status: active
+    unit: 元
+    definition: |
+      沪深北三所（SSE / SZSE / BSE，含北交所）的融资余额 + 融券余额合计。
+      quant_data.margin_market_daily 中 exchange_id=ALL 的行；
+      ALL = SSE + SZSE + BSE 三所求和。
+      只有三所数据齐全的交易日才写入 ALL 行，避免把部分合计当全市场。
+    formula: |
+      rzrqye = rzye + rqye
+    facts:
+      - source: quant_data.margin_market_daily
+        kind: mongo_collection
+        fields: [trade_date, exchange_id, rzye, rqye, rzrqye, rzmre, rzche, rqmcl, rqyl]
+        filters: ["exchange_id = ALL"]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+      - name: exchange_id
+        values: [ALL, SSE, SZSE, BSE]
+    derived_from: []
+    constraints:
+      additive: true
+      additive_scope: "rzrqye 在三所间可加；单所行不是全市场"
+      positive_only: true
+      denominator: null
+      as_of: trade_date
+    quality:
+      - "缺任一交易所数据的日期不会写 ALL 行；as_of 以最新完整 ALL 行为准"
+      - "SZSE/BSE 的 T-1 数据可能延迟到次日早晨；周五数据可能周一早才齐"
+    standards: []
+    source_of_truth:
+      code: quant-data-engine/src/quant_data_engine/tasks/run_margin_sync.py
+      code_aux: quantFinance/services/market_stats.py
+      mcp_tool: market_stats_overview
+    caveats:
+      - "含北交所；不要用 SSE+SZSE 自算替代 ALL"
+      - "Tushare 返回单位是元，不是亿元"
+    deprecated_aliases: []
+
+  - name: margin_delta_30d
+    display_name: 两融余额30日变化
+    aliases: [两融30日增量, 两融余额变化, margin delta 30d]
+    category: margin
+    status: active
+    unit: 元
+    definition: |
+      最新交易日 rzrqye 与 30 个交易日前 rzrqye 之差。
+      窗口按序列行索引回退 30 行，不是 30 个自然日。
+    formula: |
+      delta_30d = rzrqye_t - rzrqye_{t-30 trading rows}
+    facts:
+      - source: derived from margin_balance
+        kind: derived
+        fields: [trade_date, rzrqye]
+    dimensions:
+      - name: trade_date
+        granularity: [day]
+    derived_from: [margin_balance]
+    constraints:
+      additive: false
+      positive_only: false
+      window: 30 trading rows
+      as_of: trade_date
+    quality:
+      - "序列不足 30 行时返回 null；不得用更短窗口冒充 30 日变化"
+      - "两端任一缺失即 null"
+    standards: []
+    source_of_truth:
+      code: quantFinance/services/market_stats.py
+      note: "attach_window_delta(field='rzrqye', window=30)"
+      mcp_tool: market_stats_overview
+    caveats:
+      - "按交易日行数回退，停牌/缺行的日期不占窗口；与自然日差 30 天不同"
+    deprecated_aliases: []
+
+  # ─────────────────────────────── 估值 ───────────────────────────────
+
+  - name: stock_pe_ttm_normalized
+    display_name: 个股归一化 PE-TTM
+    aliases: [归一化PE, normalized PE TTM, pe_ttm]
+    category: valuation
+    status: active
+    unit: 倍
+    definition: |
+      用总市值（万元）与 TTM 归母净利润（元）重算的 PE：
+      normalized_pe_ttm = total_mv * 10000 / ttm_net_income。
+      TTM 口径：报告期为 1231 时直接用最新全年；Q1/Q2/Q3 时
+      TTM = 本期累计 + 上年全年 - 上年同期累计。
+      返回 normalized_pe_method / normalized_pe_period / normalized_pe_formula。
+    formula: |
+      ttm = current_cumulative + prev_fy - prev_same_period
+      pe  = total_mv_wan * 10000 / ttm_net_income_yuan
+    facts:
+      - source: quant_data.financial_income
+        kind: mongo_collection
+        fields: [ts_code, end_date, n_income_attr_p]
+      - source: quant_data.financial_daily_basic
+        kind: mongo_collection
+        fields: [ts_code, trade_date, total_mv, pe_ttm]
+    dimensions:
+      - name: symbol
+      - name: period
+        granularity: [quarter, fiscal_year]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: true
+      denominator: "TTM 归母净利润（元）"
+      as_of: period
+    quality:
+      - "TTM <= 0 或 total_mv <= 0 时 PE 返回 null，不得引用"
+      - "引用时必须带 normalized_pe_method 与 normalized_pe_period"
+      - "total_mv 单位万元，换算净利润元时乘 10000"
+    standards: []
+    source_of_truth:
+      code: quantFinance/routers/hermes_quant_tools.py
+      code_aux: _ttm_from_cumulative_income / _normalized_pe_from_ttm
+      mcp_tool: stock_valuation_metrics
+    caveats:
+      - "与 Tushare 原生 pe_ttm 不是同一口径，不能直接混用/拼接"
+      - "亏损股返回 null，不要当 0 或负数引用"
+    deprecated_aliases: []
+
+  - name: stock_peg
+    display_name: 个股 PEG
+    aliases: [PEG, peg ratio, 市盈率相对盈利增长]
+    category: valuation
+    status: active
+    unit: 倍
+    definition: |
+      PEG = PE / 增速(%)。系统有两个口径，引用时必须注明：
+      - peg_hist：PE-TTM / 历史净利同比增速（financial_indicator.netprofit_yoy）
+      - forward_peg：前瞻 PE / 前瞻一致预期增速（earnings_report_rc 两个 Q4 净利中位数）
+      仅当 PE > 0 且增速 > 0 时有意义；任一非正返回 null（PEG 无意义）。
+    formula: |
+      peg = pe / growth_pct
+      if pe <= 0 or growth_pct <= 0: null
+    facts:
+      - source: quant_data.financial_indicator
+        kind: mongo_collection
+        fields: [ts_code, end_date, netprofit_yoy]
+      - source: quant_data.earnings_report_rc
+        kind: mongo_collection
+        fields: [ts_code, forecast_period, net_profit_median]
+      - source: quant_data.financial_daily_basic
+        kind: mongo_collection
+        fields: [ts_code, trade_date, pe_ttm, total_mv]
+    dimensions:
+      - name: symbol
+      - name: period
+      - name: peg_basis
+        values: [hist, forward]
+    derived_from: [stock_pe_ttm_normalized]
+    constraints:
+      additive: false
+      positive_only: true
+      denominator: "growth_pct（%）"
+      as_of: period
+    quality:
+      - "forward_peg 需要至少两个 Q4 全年一致预期净利中位数；不足时状态为 insufficient_consensus，不得硬算"
+      - "PE 或增速非正一律 null，不得把 null 当 0"
+    standards: []
+    source_of_truth:
+      code: quantFinance/routers/hermes_quant_tools.py
+      code_aux: _peg_or_none / _forward_growth_from_consensus
+      mcp_tool: stock_valuation_metrics
+    caveats:
+      - "PEG 对增速口径敏感；同一股票用前瞻增速与历史增速会得到不同 PEG，必须带 peg_basis"
+      - "不要把 peg_hist 与 forward_peg 拼成一条序列"
+    deprecated_aliases: []
+
+  # ─────────────────────────────── 评分 ───────────────────────────────
+
+  - name: stock_composite_score
+    display_name: 个股综合评分
+    aliases: [综合评分, 综合分, composite score, 评分]
+    category: scoring
+    status: active
+    unit: 分（0–100）
+    definition: |
+      六维评分（technical / fundamental / value / growth / money_flow / cycle）
+      按策略权重加权的综合分。权重唯一定义在
+      quant-scorer/shared/scoring_weights.py 的 weight_strategies()；
+      共 8 种策略 key：balanced（默认）/ value_oriented / growth_oriented /
+      trading_oriented / defensive / cycle_oriented / conservative / aggressive。
+      落库 finance.stock_scores，按 symbol + score_date + index_codes 查询。
+      生产日终评分自 2026-11-23 起只评 csi1000；其余宽基标签冻结在 20261123。
+    formula: |
+      composite[strategy] = Σ dimension_score_i * weight_i
+      权重见 scoring_weights.py；不得在别处复制权重表。
+    facts:
+      - source: finance.stock_scores
+        kind: mongo_collection
+        fields: [symbol, score_date, composite_score, cycle_score, value_score, fundamental_score, growth_score, technical_score, money_flow_score, index_codes]
+    dimensions:
+      - name: symbol
+      - name: score_date
+        granularity: [day]
+      - name: strategy
+        values: [balanced, value_oriented, growth_oriented, trading_oriented, defensive, cycle_oriented, conservative, aggressive]
+      - name: index_code
+        values: [csi1000]
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: true
+      denominator: null
+      as_of: score_date
+    quality:
+      - "当前截面必须显式带 index_code=csi1000；其余宽基 2026-11-24 起不再更新"
+      - "score_date 是评分运行日；19:00 运行，价格未落地时拒绝评分"
+      - "同一 symbol 可能有多个 index_codes 标签；不要跨标签混排"
+    standards:
+      - name: score_band
+        definition: "80–100 优秀；70–79 良好；60–69 一般；50–59 较差（rank 端点的分档阈值）"
+    source_of_truth:
+      code: quant-scorer/run_scoring.sh
+      code_aux: quant-scorer/shared/scoring_weights.py
+      mcp_tool: stock_score_detail
+    caveats:
+      - "不要用 hs300/a500/csi500/star50 的 2026-11-24 之后数据做当前截面——它们已冻结"
+      - "同日不同策略的综合分不可直接比较"
+      - "daily gold 自 2026-11-23 起停止更新"
+    deprecated_aliases: []
+
+  - name: stock_score_rank
+    display_name: 个股评分排名
+    aliases: [评分排名, score rank, topN]
+    category: scoring
+    status: active
+    unit: 名次
+    definition: |
+      在同一 score_date、同一 index_code 的完整截面内，按指定策略的综合分
+      降序排名；第 1 名分数最高。ranking 端点按「有完整截面的单一评分日」取数。
+    formula: |
+      rank = 1 + count(同截面中 composite_score > 本股)
+      并列名次按端点实现约定处理。
+    facts:
+      - source: derived from finance.stock_scores
+        kind: derived
+        fields: [symbol, score_date, index_codes, composite_score]
+    dimensions:
+      - name: score_date
+      - name: index_code
+      - name: strategy
+    derived_from: [stock_composite_score]
+    constraints:
+      additive: false
+      positive_only: true
+      denominator: null
+      as_of: score_date
+    quality:
+      - "必须同一 score_date、同一 index_code、同一 strategy；跨截面排名不可比"
+      - "a500 与 csi1000 有 41 只重叠，残缺截面会把排名提前"
+    standards: []
+    source_of_truth:
+      code: quantFinance/routers/stock_ranking.py
+      mcp_tool: stock_ranking
+    caveats:
+      - "不要用最新日期跨 index_code 混排；不要拼不同 score_date 的排名"
+    deprecated_aliases: []
+
+  # ─────────────────────────────── 研究（IC） ───────────────────────────────
+
+  - name: rank_ic
+    display_name: 截面 Rank IC
+    aliases: [RankIC, 秩相关IC, rank information coefficient]
+    category: research
+    status: research
+    unit: 相关系数（-1–1）
+    definition: |
+      同一交易日截面上，因子值（或评分）与前瞻收益的 Spearman 秩相关系数。
+      每个日期单独计算；有效样本 < 30 的日期跳过。
+      horizon（前瞻收益窗口，单位交易日）必须显式声明，代码没有默认 horizon。
+      summarize 输出 n / mean / t / win / mde80；t = mean/se，
+      mde80 = 2.8016 * se。
+    formula: |
+      ic_t = spearman(rank(score_i), rank(forward_return_i))
+      i 属于同一 score_date 截面；有效样本 n >= 30
+    facts:
+      - source: research panel (factor/score panel + forward return)
+        kind: computed_panel
+        fields: [score_date, symbol, score, forward_return]
+    dimensions:
+      - name: score_date
+        granularity: [day]
+      - name: horizon
+        description: "前瞻收益窗口（交易日数），必须显式声明"
+    derived_from: []
+    constraints:
+      additive: false
+      positive_only: false
+      min_sample: 30
+      requires_horizon: true
+      as_of: score_date
+    quality:
+      - "horizon 必须显式声明（如未来 5/20 个交易日）；代码没有默认 horizon"
+      - "summary 的 per_year 必须按频率显式传入；summarize 默认 12.2 是月度口径，日频约 244"
+    standards:
+      - name: ic_sample
+        definition: "每个截面有效样本 >= 30；否则该日期不计入 IC 序列"
+    source_of_truth:
+      code: quant-scorer/sleeve/scoring.py
+      code_aux: rank_ic / summarize
+    caveats:
+      - "这是截面 IC，不是时间序列 IC；不同 horizon 的 IC 不可混在一起平均"
+      - "低功效阴性不是反证；先看 n / MDE，再谈显著性"
+    deprecated_aliases: []
+
+  # ─────────────────────────────── 持仓 ───────────────────────────────
+
+  - name: portfolio_total_asset
+    display_name: 组合总资产
+    aliases: [账户总资产, 总资产, total asset, 总权益]
+    category: portfolio
+    status: active
+    unit: 元
+    definition: |
+      账户总资产。优先取 finance.trader_accounts.total_asset；
+      若为 0 或缺失，用 market_value + cash 计算，并标记 total_asset_basis
+      （source | market_value_plus_cash）。
+    formula: |
+      total_asset = total_asset_source if total_asset_source > 0
+                    else market_value + cash
+    facts:
+      - source: finance.trader_accounts
+        kind: mongo_collection
+        fields: [user_id, securities_account_id, total_asset, market_value, cash, available_cash, synced_at]
+      - source: finance.trader_account_equity
+        kind: mongo_collection
+        fields: [user_id, securities_account_id, date, total_asset, market_value]
+    dimensions:
+      - name: user_id
+      - name: securities_account_id
+      - name: date
+        granularity: [day]
+    derived_from: []
+    constraints:
+      additive: true
+      additive_scope: "只在显式 all_accounts 聚合时跨账户相加；单账户分析不得混账户"
+      positive_only: false
+      denominator: null
+      as_of: synced_at
+    quality:
+      - "account synced_at 超过 6 小时标记 stale"
+      - "latest equity total 与 account total 差异 >0.5% 时告警"
+      - "trader_accounts.total_asset 为 0 时改用 market_value + cash，并标记 basis"
+    standards: []
+    source_of_truth:
+      code: quantFinance/services/portfolio_snapshot.py
+      mcp_tool: portfolio_snapshot
+    caveats:
+      - "国信证券的 total_asset 不含当日可用现金（夜间逆回购扫走后 QMT 看不到），见 live_equity.BROKER_TOTAL_EXCLUDES_CASH；不要把 available_cash 无条件加回"
+      - "多账户必须按 securities_account_id 分别读取；legacy 无 id 行只在账户为空时借用"
+    deprecated_aliases: []
+
+  - name: portfolio_position_weight
+    display_name: 持仓权重
+    aliases: [个股权重, 持仓权重, position weight, 仓位占比]
+    category: portfolio
+    status: active
+    unit: ratio（0–1）
+    definition: |
+      两个分母必须区分：
+      - weight = 个股市值 / 所有持仓市值之和（仓位内权重，满仓时合计 = 1）
+      - weight_of_total_asset = 个股市值 / 账户总资产（含现金分母，合计 < 1 时剩余为现金/其他）
+    formula: |
+      weight = mv_i / Σ mv_j
+      weight_of_total_asset = mv_i / total_asset
+    facts:
+      - source: derived from finance.trader_positions + portfolio_total_asset
+        kind: derived
+        fields: [user_id, securities_account_id, symbol, market_value, weight, weight_of_total_asset]
+    dimensions:
+      - name: user_id
+      - name: securities_account_id
+      - name: symbol
+    derived_from: [portfolio_total_asset]
+    constraints:
+      additive: false
+      positive_only: false
+      denominator: "两种：Σ持仓市值 或 账户总资产"
+      as_of: synced_at
+    quality:
+      - "market_value 优先取行内字段，缺失时 qty * last_price"
+      - "行情 stale 时权重失真；先看 account.synced_is_stale 与 data_quality.warnings"
+    standards: []
+    source_of_truth:
+      code: quantFinance/services/portfolio_snapshot.py
+      mcp_tool: portfolio_snapshot
+    caveats:
+      - "谈『仓位』必须说明用的是哪个分母；两个 weight 不可混用"
+      - "跨账户不可加总权重；要合计先各自算完再按总资产加权"
+    deprecated_aliases: []
