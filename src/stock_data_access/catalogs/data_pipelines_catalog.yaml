@@ -314,6 +314,44 @@ pipelines:
         channels: [webhook, data_pulse]
         "on": [repair_failed, still_violated]
 
+  - id: index_csindex_pe
+    label: 中证官网指数PE
+    job_status_key: index_csindex_pe
+    group: layer0
+    depends_on: [index_daily]
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "Supercronic 工作日 18:05 → daily_market_sync.sh index_csindex_pe（csindex 官方 PE）"
+    freshness:
+      database: quant_data
+      collection: index_csindex_pe_daily
+      field: trade_date
+      field_kind: date_string
+    contract:
+      # Tushare index_dailybasic does not cover 932000.CSI (CSI 2000) or several
+      # other CSI indices. This collection carries the official PE series from
+      # csindex.com.cn and is the only source for those codes.
+      source: csindex
+      depends_on: [index_daily]
+      storage:
+        database: quant_data
+        collection: index_csindex_pe_daily
+        date_field: trade_date
+        symbol_field: index_code
+      window: { start: "20230613", end: rolling }
+      sla:
+        max_lag_trading_days: 1
+        min_coverage_pct: 99.0
+        min_symbols_latest_day: 7
+      on_violation:
+        auto_repair: true
+        repair_task: run_index_csindex_pe_sync
+        repair_args: ["--start", "{start}", "--end", "{end}"]
+        max_repair_window_days: 30
+      alert:
+        channels: [webhook, data_pulse]
+        "on": [repair_failed, still_violated]
+
   - id: margin_sync
     label: 沪深两融汇总
     job_status_key: margin_sync
