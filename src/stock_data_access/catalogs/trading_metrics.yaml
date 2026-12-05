@@ -691,7 +691,6 @@ metrics:
     source_of_truth:
       code: quant-scorer/run_scoring.sh
       code_aux: quant-scorer/shared/scoring_weights.py
-      mcp_tool: stock_score_detail
     caveats:
       - "不要用 hs300/a500/csi500/star50 的 2026-11-24 之后数据做当前截面——它们已冻结"
       - "同日不同策略的综合分不可直接比较"
