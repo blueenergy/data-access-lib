@@ -1,0 +1,2082 @@
+# Data collection (asset) catalog.
+#
+# This file answers: what is this collection, who owns it, who produces/reads
+# it, what is its grain, and how long should it live. It is NOT:
+#   - data_pipelines_catalog.yaml (did the data arrive? source/SLA/contract)
+#   - trading_metrics.yaml (how is the metric computed? definition/denominator)
+#
+# Conventions:
+#   key: <database>.<collection>
+#   status: active | frozen | deprecated | experiment | cleanup_candidate | unreviewed
+#   layer: raw | derived | feature | reference | ops | experiment | ml
+#   retention.kind: permanent | rolling | ttl | one_off | latest_only | undecided
+#   reviewed.by: human | agent  (agent = draft, needs human sign-off)
+#
+# P0 scope: quant_data / quant_realtime / quant_ml. finance (application data)
+# is intentionally excluded. quant_experiment is an admin-only governance area.
+
+schema_version: 1
+registry: trading-collections
+updated: "2026-12-11"
+description: "A股量化系统的集合级资产目录；P0 覆盖 quant_data / quant_realtime / quant_ml 的高价值集合。"
+
+databases:
+  - key: quant_data
+    title: 外部行情主库
+    purpose: "Tushare / QMT 采集的行情、财务、指数、ETF、基金、板块与研究特征主库。"
+    writer_repos: [quant-data-engine, quant-model-platform]
+    reader_repos: [quantFinance, data-access-lib, quant-scorer, quant-portfolio, quant-model-platform]
+    sensitivity: internal
+  - key: quant_realtime
+    title: 盘中实时快照库
+    purpose: "盘中 1-2 分钟级的全市场、板块、指数与成交额快照，服务盘中强弱、风控与实时看板。"
+    writer_repos: [quant-data-engine]
+    reader_repos: [quantFinance, quant-data-engine]
+    sensitivity: internal
+  - key: quant_ml
+    title: 模型平台库
+    purpose: "模型训练 job、数据集清单、模型注册表与 shadow 预测；旁路运行，不影响 stock_scores 与交易下单链。"
+    writer_repos: [quant-model-platform]
+    reader_repos: [quant-model-platform, quant-scorer, quant-portfolio, quantFinance]
+    sensitivity: internal
+
+experiment_database:
+  key: quant_experiment
+  env: EXPERIMENT_DB_NAME
+  title: 实验数据临时库
+  purpose: "一次性、探索性、probe/pilot/验证写入的唯一落点；生产库不再接收实验集合。"
+  naming: "exp_<topic>[_<yyyymmdd>]"
+  default_ttl_days: 30
+  max_ttl_days: 180
+  registry_database: finance
+  registry_collection: experiment_registry
+  sensitivity: admin_only
+
+collections:
+
+  # ── quant_data: 行情与基础参考 ───────────────────────────────────────────
+
+  - key: quant_data.volume_price
+    title: A股日线行情（主表）
+    description: "全市场 A 股日线 OHLCV。原始价与复权因子分离存储，是评分、回测、K 线的主数据源；盘中 miniQMT/大 QMT 会双写 realtime_* 快照字段，盘后由 Tushare 覆盖。"
+    used_for: "日线行情、复权计算、评分、回测、K 线展示"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_stock_daily], kind: repo}
+    producer:
+      pipelines: [stock_daily]
+      source: "tushare.daily + miniqmt/bigqmt 实时日K"
+      schedule: "工作日 15:11 级联 dispatcher；盘中 60s 实时日K"
+    consumers:
+      repos: [quant-scorer, quant-portfolio, quantFinance, data-access-lib, quant-model-platform]
+      apis: ["/records/", "/kline"]
+      tabs: [stock-workbench, watchlist, kline-comparison]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: symbol, type: string, meaning: 带交易所后缀的代码}
+      - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
+      - {name: open, type: number, unit: 元, meaning: 开盘价（原始价）}
+      - {name: high, type: number, unit: 元, meaning: 最高价（原始价）}
+      - {name: low, type: number, unit: 元, meaning: 最低价（原始价）}
+      - {name: close, type: number, unit: 元, meaning: 收盘价（原始价）}
+      - {name: pre_close, type: number, unit: 元, meaning: 昨收价}
+      - {name: change, type: number, unit: 元, meaning: 涨跌额}
+      - {name: pct_chg, type: number, unit: "%", meaning: 涨跌幅}
+      - {name: volume, type: number, unit: 手, meaning: 成交量}
+      - {name: amount, type: number, unit: 千元, meaning: 成交额}
+      - {name: source, type: string, meaning: 数据来源标记}
+      - {name: update_time, type: string, meaning: 最后写入时间}
+    field_source: "tushare.daily"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
+      - {fields: [symbol, trade_date]}
+    retention: {kind: permanent, note: "历史行情不可丢"}
+    sensitivity: internal
+    caveats:
+      - "原始价，不复权；复权用 stock_adj_factor 在读取时计算。"
+      - "trade_date 是字符串，不是 BSON Date。"
+      - "amount 为 Tushare 千元口径；realtime_amount_yuan 才是元。"
+      - "盘中 realtime_* 字段由 miniQMT/大 QMT 双写，盘后 source=tushare。"
+    links:
+      pipelines: [stock_daily]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.money_flow
+    title: 个股资金流向
+    description: "Tushare moneyflow 的小/中/大/特大单买卖量与金额，用于资金维度评分、题材资金流与量价研究。"
+    used_for: "资金流评分、题材资金流、主力行为研究"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_moneyflow_sync], kind: repo}
+    producer:
+      pipelines: [moneyflow]
+      source: "tushare.moneyflow"
+      schedule: "工作日盘后级联 dispatcher"
+    consumers:
+      repos: [quant-scorer, quantFinance, quant-model-platform]
+      tabs: [stock-workbench, hot-stock]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
+      - {name: buy_elg_amount, type: number, unit: 万元, meaning: 特大单买入额}
+      - {name: buy_lg_amount, type: number, unit: 万元, meaning: 大单买入额}
+      - {name: buy_md_amount, type: number, unit: 万元, meaning: 中单买入额}
+      - {name: buy_sm_amount, type: number, unit: 万元, meaning: 小单买入额}
+      - {name: sell_elg_amount, type: number, unit: 万元, meaning: 特大单卖出额}
+      - {name: net_mf_amount, type: number, unit: 万元, meaning: 净流入额}
+    field_source: "tushare.moneyflow"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "金额单位为 Tushare 原口径（万元），成交量单位为手，跨表比较前先核对单位。"
+    links:
+      pipelines: [moneyflow]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.stock_info
+    title: 股票基础信息
+    description: "A 股/北交所上市标的基础快照，含名称、估值、申万行业归属；是 universe、名称与行业映射的权威来源。"
+    used_for: "股票 universe、名称/行业映射、估值快照"
+    domain: reference
+    layer: reference
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_stock_info_sync], kind: repo}
+    producer:
+      pipelines: [stock_info]
+      source: "tushare.stock_basic + 估值/申万补全"
+      schedule: "工作日 17:20"
+    consumers:
+      repos: [quantFinance, quant-scorer, quant-portfolio, data-access-lib, quant-model-platform]
+      apis: ["/stock-info", "/records/"]
+      tabs: [stock-workbench, watchlist, ranking]
+    grain: "每个 ts_code 一条（全量快照）"
+    primary_key: [ts_code]
+    date_field: last_update
+    date_kind: bson_date
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: symbol, type: string, meaning: 带交易所后缀的代码}
+      - {name: name, type: string, meaning: 股票名称}
+      - {name: industry, type: string, meaning: 行业（Tushare 口径）}
+      - {name: list_date, type: string, meaning: 上市日期 YYYYMMDD}
+      - {name: list_status, type: string, meaning: 上市状态}
+      - {name: pe, type: number, meaning: 市盈率}
+      - {name: pb, type: number, meaning: 市净率}
+      - {name: total_mv, type: number, unit: 万元, meaning: 总市值}
+      - {name: circ_mv, type: number, unit: 万元, meaning: 流通市值}
+      - {name: sw_l1, type: string, meaning: 申万一级行业}
+      - {name: sw_l2, type: string, meaning: 申万二级行业}
+      - {name: last_update, type: date, meaning: 最后更新时间}
+    field_source: "tushare.stock_basic + daily_basic"
+    indexes:
+      - {fields: [ts_code]}
+      - {fields: [symbol]}
+      - {fields: [name]}
+      - {fields: [sw_l1]}
+    retention: {kind: permanent, note: "参考快照，保留最新覆盖"}
+    sensitivity: internal
+    caveats:
+      - "估值字段是最近一次快照，不回填历史；历史估值用 financial_daily_basic。"
+      - "industry 与 sw_l1/l2/l3 是两套口径，不要混用。"
+    links:
+      pipelines: [stock_info]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.stock_adj_factor
+    title: 股票复权因子
+    description: "每 (ts_code, trade_date) 的复权因子。读取时用于 hfq/qfq 计算，不落物理复权价。"
+    used_for: "前复权/后复权价格计算"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_stock_adj_factor_sync], kind: repo}
+    producer:
+      pipelines: [stock_adj_factor]
+      source: "tushare.adj_factor"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [data-access-lib, quant-scorer, quant-portfolio, quantFinance, quant-model-platform]
+      tabs: [stock-workbench, kline-comparison]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
+      - {name: adj_factor, type: number, meaning: 复权因子}
+      - {name: source, type: string, meaning: 数据来源}
+    field_source: "tushare.adj_factor"
+    indexes:
+      - {fields: [symbol, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "复权价在读取时计算，严禁落物理复权表。"
+    links:
+      pipelines: [stock_adj_factor]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.minute_bars
+    title: A股分钟K线（本地桥聚合）
+    description: "miniQMT tick 聚合的 1 分钟 K 线；trade_date 实际是 YYYYMMDDHHMM。只覆盖桥订阅 universe，不是全市场厂商分钟。"
+    used_for: "分时/1分钟 K 线、盘中策略、分钟级研究"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [tick_minute], kind: repo}
+    producer:
+      pipelines: []
+      source: "miniQMT tick 聚合"
+      schedule: "盘中持续"
+    consumers:
+      repos: [quantFinance, data-access-lib]
+      apis: ["/intraday-line/", "/records/"]
+      tabs: [watchlist, stock-workbench]
+    grain: "每个 (symbol, trade_date[YYYYMMDDHHMM]) 一条"
+    primary_key: [symbol, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: symbol, type: string, meaning: 带交易所后缀的代码}
+      - {name: trade_date, type: string, meaning: 分钟时间戳 YYYYMMDDHHMM}
+      - {name: open, type: number, unit: 元, meaning: 分钟开盘价}
+      - {name: high, type: number, unit: 元, meaning: 分钟最高价}
+      - {name: low, type: number, unit: 元, meaning: 分钟最低价}
+      - {name: close, type: number, unit: 元, meaning: 分钟收盘价}
+      - {name: volume, type: number, unit: 股, meaning: 分钟成交量}
+      - {name: amount, type: number, unit: 元, meaning: 分钟成交额}
+    indexes:
+      - {fields: [symbol, trade_date]}
+    retention: {kind: undecided, note: "984MB / 640万条；保留窗口待定"}
+    sensitivity: internal
+    caveats:
+      - "trade_date 含时分，不是纯日期。"
+      - "只覆盖 miniQMT 桥订阅 universe；全市场厂商分钟见 minute_bars_external。"
+      - "amount 单位是元（样例 69631072 / 37436 股 / 18.6 元）。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.financial_daily_basic
+    title: 每日财务基础指标
+    description: "Tushare daily_basic 的每日估值、换手、市值与股息率；由 stock_daily pipeline 同步，覆盖全市场。"
+    used_for: "每日估值、换手率、市值、股息率"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_stock_daily], kind: repo}
+    producer:
+      pipelines: [stock_daily]
+      source: "tushare.daily_basic"
+      schedule: "工作日 15:11 级联 dispatcher"
+    consumers:
+      repos: [quant-scorer, quantFinance, quant-model-platform, data-access-lib]
+      tabs: [stock-workbench, market-stats, ranking]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
+      - {name: pe, type: number, meaning: 市盈率}
+      - {name: pe_ttm, type: number, meaning: 市盈率 TTM}
+      - {name: pb, type: number, meaning: 市净率}
+      - {name: ps, type: number, meaning: 市销率}
+      - {name: dv_ratio, type: number, unit: "%", meaning: 股息率}
+      - {name: total_mv, type: number, unit: 万元, meaning: 总市值}
+      - {name: circ_mv, type: number, unit: 万元, meaning: 流通市值}
+      - {name: turnover_rate, type: number, unit: "%", meaning: 换手率}
+      - {name: volume_ratio, type: number, meaning: 量比}
+    field_source: "tushare.daily_basic"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "total_mv/circ_mv 为万元口径。"
+      - "与 stock_info 的估值字段是快照 vs 历史的关系，不要混用。"
+    links:
+      pipelines: [stock_daily]
+      metrics: [market_pe_all_a]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.financial_income
+    title: 利润表
+    description: "Tushare income 利润表，按报告期存储收入、成本、费用、净利润等；PIT 使用时以 ann_date/f_ann_date 为准。"
+    used_for: "盈利分析、财报因子、基本面评分"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_financial_sync], kind: repo}
+    producer:
+      pipelines: [financial_sync]
+      source: "tushare.income"
+      schedule: "财报季盘后"
+    consumers:
+      repos: [quant-scorer, quant-model-platform, quantFinance]
+      tabs: [earnings-hunter, stock-workbench]
+    grain: "每个 (ts_code, end_date, report_type) 一条"
+    primary_key: [ts_code, end_date, report_type]
+    date_field: end_date
+    date_kind: period_end
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: ann_date, type: string, meaning: 公告日期 YYYYMMDD}
+      - {name: f_ann_date, type: string, meaning: 实际公告日期}
+      - {name: end_date, type: string, meaning: 报告期 YYYYMMDD}
+      - {name: report_type, type: number, meaning: 报表类型}
+      - {name: total_revenue, type: number, unit: 元, meaning: 营业总收入}
+      - {name: revenue, type: number, unit: 元, meaning: 营业收入}
+      - {name: oper_cost, type: number, unit: 元, meaning: 营业成本}
+      - {name: operate_profit, type: number, unit: 元, meaning: 营业利润}
+      - {name: n_income, type: number, unit: 元, meaning: 净利润}
+      - {name: n_income_attr_p, type: number, unit: 元, meaning: 归母净利润}
+    field_source: "tushare.income"
+    indexes:
+      - {fields: [ts_code, end_date, report_type]}
+      - {fields: [end_date]}
+      - {fields: [ann_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "PIT 以 ann_date/f_ann_date 为准，不要用 end_date 当可用日。"
+      - "金额单位为元；report_type 不同可能产生同报告期多行。"
+    links:
+      pipelines: [financial_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.financial_balance
+    title: 资产负债表
+    description: "Tushare balancesheet 资产负债表，覆盖资产、负债、权益与主要科目。"
+    used_for: "财务健康度、偿债能力、资产质量"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_financial_sync], kind: repo}
+    producer:
+      pipelines: [financial_sync]
+      source: "tushare.balancesheet"
+      schedule: "财报季盘后"
+    consumers:
+      repos: [quant-scorer, quant-model-platform, quantFinance]
+      tabs: [earnings-hunter, stock-workbench]
+    grain: "每个 (ts_code, end_date, report_type) 一条"
+    primary_key: [ts_code, end_date, report_type]
+    date_field: end_date
+    date_kind: period_end
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: ann_date, type: string, meaning: 公告日期}
+      - {name: end_date, type: string, meaning: 报告期}
+      - {name: total_assets, type: number, unit: 元, meaning: 总资产}
+      - {name: total_liab, type: number, unit: 元, meaning: 总负债}
+      - {name: total_hldr_eqy_exc_min_int, type: number, unit: 元, meaning: 归母权益}
+      - {name: money_cap, type: number, unit: 元, meaning: 货币资金}
+      - {name: inventories, type: number, unit: 元, meaning: 存货}
+      - {name: accounts_receiv, type: number, unit: 元, meaning: 应收账款}
+    field_source: "tushare.balancesheet"
+    indexes:
+      - {fields: [ts_code, end_date]}
+      - {fields: [end_date]}
+      - {fields: [ann_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "PIT 以 ann_date/f_ann_date 为准。"
+      - "字段名保持 Tushare 原拼写（如 accounts_receiv）。"
+    links:
+      pipelines: [financial_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.financial_cashflow
+    title: 现金流量表
+    description: "Tushare cashflow 现金流量表，覆盖经营/投资/筹资活动现金流与自由现金流相关科目。"
+    used_for: "现金流质量、经营现金含量、财务风险"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_financial_sync], kind: repo}
+    producer:
+      pipelines: [financial_sync]
+      source: "tushare.cashflow"
+      schedule: "财报季盘后"
+    consumers:
+      repos: [quant-scorer, quant-model-platform, quantFinance]
+      tabs: [earnings-hunter, stock-workbench]
+    grain: "每个 (ts_code, end_date, report_type) 一条"
+    primary_key: [ts_code, end_date, report_type]
+    date_field: end_date
+    date_kind: period_end
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: ann_date, type: string, meaning: 公告日期}
+      - {name: end_date, type: string, meaning: 报告期}
+      - {name: n_cashflow_act, type: number, unit: 元, meaning: 经营活动现金流净额}
+      - {name: n_cashflow_inv_act, type: number, unit: 元, meaning: 投资活动现金流净额}
+      - {name: n_cash_flows_fnc_act, type: number, unit: 元, meaning: 筹资活动现金流净额}
+      - {name: free_cashflow, type: number, unit: 元, meaning: 自由现金流}
+      - {name: end_bal_cash, type: number, unit: 元, meaning: 期末现金余额}
+    field_source: "tushare.cashflow"
+    indexes:
+      - {fields: [ts_code, end_date, report_type]}
+      - {fields: [end_date]}
+      - {fields: [ann_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "PIT 以 ann_date/f_ann_date 为准。"
+      - "free_cashflow 在部分报告期为 null，使用前先判空。"
+    links:
+      pipelines: [financial_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.financial_indicator
+    title: 财务指标
+    description: "Tushare fina_indicator 财务指标，含 ROE、毛利率、周转率、同比增速等派生比率。"
+    used_for: "盈利能力、成长性、营运效率、财务评分"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_financial_sync], kind: repo}
+    producer:
+      pipelines: [financial_sync]
+      source: "tushare.fina_indicator"
+      schedule: "财报季盘后"
+    consumers:
+      repos: [quant-scorer, quant-model-platform, quantFinance]
+      tabs: [earnings-hunter, stock-workbench, ranking]
+    grain: "每个 (ts_code, end_date) 一条"
+    primary_key: [ts_code, end_date]
+    date_field: end_date
+    date_kind: period_end
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: ann_date, type: string, meaning: 公告日期}
+      - {name: end_date, type: string, meaning: 报告期}
+      - {name: roe, type: number, unit: "%", meaning: 净资产收益率}
+      - {name: roe_dt, type: number, unit: "%", meaning: 扣非 ROE}
+      - {name: gross_margin, type: number, unit: "%", meaning: 毛利率}
+      - {name: netprofit_margin, type: number, unit: "%", meaning: 净利率}
+      - {name: or_yoy, type: number, unit: "%", meaning: 营收同比}
+      - {name: netprofit_yoy, type: number, unit: "%", meaning: 净利润同比}
+      - {name: debt_to_assets, type: number, unit: "%", meaning: 资产负债率}
+      - {name: current_ratio, type: number, meaning: 流动比率}
+    field_source: "tushare.fina_indicator"
+    indexes:
+      - {fields: [ts_code, end_date]}
+      - {fields: [end_date]}
+      - {fields: [ann_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "PIT 以 ann_date/f_ann_date 为准。"
+      - "比率字段单位以 Tushare 原口径为准，部分为小数而非百分数。"
+    links:
+      pipelines: [financial_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.index_prices
+    title: 指数日线行情
+    description: "主要宽基/行业指数的日线 OHLCV，是回测基准、指数 K 线与市场状态判断的来源。"
+    used_for: "指数 K 线、回测基准、市场状态"
+    domain: index
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_index_daily], kind: repo}
+    producer:
+      pipelines: [index_daily]
+      source: "tushare.index_daily"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer, data-access-lib, quant-portfolio]
+      apis: ["/index-kline/", "/kline"]
+      tabs: [index-kline, market-trend, kline-comparison]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 指数代码}
+      - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
+      - {name: open, type: number, meaning: 开盘点位}
+      - {name: high, type: number, meaning: 最高点位}
+      - {name: low, type: number, meaning: 最低点位}
+      - {name: close, type: number, meaning: 收盘点位}
+      - {name: vol, type: number, unit: 手, meaning: 成交量}
+      - {name: amount, type: number, unit: 千元, meaning: 成交额}
+    field_source: "tushare.index_daily"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "指数成交额是成分股合计口径，不等于 ETF 成交额。"
+    links:
+      pipelines: [index_daily]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.index_daily_basic
+    title: 指数每日估值指标
+    description: "Tushare index_dailybasic 的指数 PE/PB/市值；市场统计 Tab 的指数估值来源。没有中证全指，全 A 估值看 market_pe_daily。"
+    used_for: "指数估值分位、市场统计"
+    domain: index
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_index_dailybasic_sync], kind: repo}
+    producer:
+      pipelines: [index_dailybasic]
+      source: "tushare.index_dailybasic"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      tabs: [market-stats, market-regime]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 指数代码}
+      - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
+      - {name: pe, type: number, meaning: 市盈率}
+      - {name: pe_ttm, type: number, meaning: 市盈率 TTM}
+      - {name: pb, type: number, meaning: 市净率}
+      - {name: total_mv, type: number, meaning: 总市值}
+      - {name: float_mv, type: number, meaning: 流通市值}
+    field_source: "tushare.index_dailybasic"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "该集合没有中证全指；全 A 谐波 PE 用 market_pe_daily。"
+    links:
+      pipelines: [index_dailybasic]
+      metrics: [market_pe_all_a]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.index_constituents
+    title: 指数成分股快照
+    description: "指数成分与权重快照，按 update_date/weight_trade_date 记录；回测使用必须 as-of，不能拿最新成分穿越历史。"
+    used_for: "指数 universe、成分权重、as-of 回测"
+    domain: index
+    layer: reference
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_index_constituents_sync], kind: repo}
+    producer:
+      pipelines: [index_constituents]
+      source: "tushare.index_member/index_weight"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quant-scorer, quant-portfolio, data-access-lib, quant-model-platform]
+      tabs: [ranking, portfolio-research]
+    grain: "每个 (index_code, symbol, update_date) 一条"
+    primary_key: [index_code, symbol, update_date]
+    date_field: update_date
+    date_kind: date_string
+    fields:
+      - {name: index_code, type: string, meaning: 指数代码}
+      - {name: symbol, type: string, meaning: 成分股代码}
+      - {name: name, type: string, meaning: 成分股名称}
+      - {name: industry, type: string, meaning: 行业}
+      - {name: weight, type: number, unit: "%", meaning: 权重}
+      - {name: update_date, type: string, meaning: 成分更新日}
+      - {name: weight_trade_date, type: string, meaning: 权重对应交易日}
+    indexes:
+      - {fields: [index_code, symbol]}
+      - {fields: [update_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "成分历史会变；回测必须用 as-of snapshot，不能用最新成分。"
+      - "update_date 与 weight_trade_date 语义不同。"
+    links:
+      pipelines: [index_constituents]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.etf_daily
+    title: ETF 日线行情
+    description: "ETF 日线 OHLCV；与股票日线分开存储，避免 ETF 混入 volume_price 的纯股票口径。"
+    used_for: "ETF K 线、ETF 轮动、资金流"
+    domain: etf
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_etf_daily], kind: repo}
+    producer:
+      pipelines: [etf_daily]
+      source: "tushare.fund_daily"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer, data-access-lib]
+      tabs: [etf, futures-kline, watchlist]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: ETF 代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: open, type: number, unit: 元, meaning: 开盘价}
+      - {name: high, type: number, unit: 元, meaning: 最高价}
+      - {name: low, type: number, unit: 元, meaning: 最低价}
+      - {name: close, type: number, unit: 元, meaning: 收盘价}
+      - {name: vol, type: number, meaning: 成交量}
+      - {name: amount, type: number, unit: 千元, meaning: 成交额}
+    field_source: "tushare.fund_daily"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "ETF 不进 volume_price；自选 K 线走 etf_daily。"
+    links:
+      pipelines: [etf_daily]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.etf_shares
+    title: ETF 份额（fund_share）
+    description: "ETF 每日份额，来自 Tushare fund_share；国家队/ETF 申赎与规模分析的来源之一。"
+    used_for: "ETF 份额、规模、申赎分析"
+    domain: etf
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_etf_daily], kind: repo}
+    producer:
+      pipelines: [etf_shares]
+      source: "tushare.fund_share"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      tabs: [etf, national-team]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: ETF 代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: fd_share, type: number, meaning: 基金份额}
+      - {name: fund_type, type: string, meaning: 基金类型}
+      - {name: market, type: string, meaning: 市场}
+    field_source: "tushare.fund_share"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "与 etf_share_size 是双源，不要混用；份额口径先确认。"
+    links:
+      pipelines: [etf_shares]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.fut_daily
+    title: 期货主力日线
+    description: "白名单期货品种的主力连续日线，含结算价、持仓量；用于期货 K 线与期股对比。"
+    used_for: "期货 K 线、期股走势对比、基差研究"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_fut_daily], kind: repo}
+    producer:
+      pipelines: [fut_daily]
+      source: "tushare.fut_daily"
+      schedule: "工作日 15:00-22:00 dispatcher"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      tabs: [futures-kline, kline-comparison]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 期货合约代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: open, type: number, meaning: 开盘价}
+      - {name: high, type: number, meaning: 最高价}
+      - {name: low, type: number, meaning: 最低价}
+      - {name: close, type: number, meaning: 收盘价}
+      - {name: settle, type: number, meaning: 结算价}
+      - {name: pre_settle, type: number, meaning: 昨结算}
+      - {name: vol, type: number, meaning: 成交量}
+      - {name: oi, type: number, meaning: 持仓量}
+      - {name: contract, type: string, meaning: 合约类型}
+    field_source: "tushare.fut_daily"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "只覆盖白名单品种；周末部署可能错过工作日窗口，需要手动回填。"
+    links:
+      pipelines: [fut_daily]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.cyq_perf
+    title: 筹码分布（获利盘与成本分位）
+    description: "Tushare cyq_perf 的筹码成本分位、平均成本与获利盘比例；筹码监控与资金行为研究的核心数据。"
+    used_for: "筹码结构、获利盘、支撑/压力、筹码监控"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_cyq_sync], kind: repo}
+    producer:
+      pipelines: [cyq_sync]
+      source: "tushare.cyq_perf"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      apis: ["/market/chip-monitor"]
+      tabs: [chip-monitor, stock-workbench]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: cost_5pct, type: number, unit: 元, meaning: 5% 成本分位}
+      - {name: cost_15pct, type: number, unit: 元, meaning: 15% 成本分位}
+      - {name: cost_50pct, type: number, unit: 元, meaning: 50% 成本分位}
+      - {name: cost_85pct, type: number, unit: 元, meaning: 85% 成本分位}
+      - {name: cost_95pct, type: number, unit: 元, meaning: 95% 成本分位}
+      - {name: weight_avg, type: number, unit: 元, meaning: 加权平均成本}
+      - {name: winner_rate, type: number, unit: "%", meaning: 获利盘比例}
+    field_source: "tushare.cyq_perf"
+    indexes:
+      - {fields: [symbol, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "筹码数据是 vendor 估算口径，不等于真实持仓成本。"
+    links:
+      pipelines: [cyq_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.stk_nineturn
+    title: 神奇九转
+    description: "Tushare stk_nineturn 的九转序列，含 up_count/down_count 与九转标志；K 线决策标记与择时研究使用。"
+    used_for: "九转择时、K 线标记、技术信号"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_nineturn_sync], kind: repo}
+    producer:
+      pipelines: [nineturn_sync]
+      source: "tushare.stk_nineturn"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer, data-access-lib]
+      tabs: [stock-workbench, watchlist, decision-gs]
+    grain: "每个 (ts_code, trade_date, freq) 一条"
+    primary_key: [ts_code, trade_date, freq]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: freq, type: string, meaning: 周期}
+      - {name: up_count, type: number, meaning: 上涨计数}
+      - {name: down_count, type: number, meaning: 下跌计数}
+      - {name: nine_up_turn, type: number, meaning: 九转上行标志}
+      - {name: nine_down_turn, type: number, meaning: 九转下行标志}
+      - {name: close, type: number, unit: 元, meaning: 收盘价}
+    field_source: "tushare.stk_nineturn"
+    indexes:
+      - {fields: [symbol, trade_date, freq]}
+      - {fields: [trade_date, freq]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "不同 freq 各自独立，跨周期不要混用。"
+    links:
+      pipelines: [nineturn_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.top_list
+    title: 龙虎榜每日明细
+    description: "Tushare top_list 的龙虎榜个股明细，含买卖额、净额、换手与上榜原因；打板/游资研究的第一层。"
+    used_for: "龙虎榜、打板、游资与首板研究"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_dragon_tiger_sync], kind: repo}
+    producer:
+      pipelines: [dragon_tiger_sync]
+      source: "tushare.top_list"
+      schedule: "工作日 19:10；周日 19:30 名录"
+    consumers:
+      repos: [quant-data-engine, quant-scorer, quantFinance]
+      tabs: [limit-up-ladder, hot-stock]
+    grain: "每个 (trade_date, ts_code, reason) 一条"
+    primary_key: [trade_date, ts_code, reason]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: name, type: string, meaning: 股票名称}
+      - {name: close, type: number, unit: 元, meaning: 收盘价}
+      - {name: pct_change, type: number, unit: "%", meaning: 涨跌幅}
+      - {name: turnover_rate, type: number, unit: "%", meaning: 换手率}
+      - {name: amount, type: number, meaning: 成交额}
+      - {name: l_buy, type: number, meaning: 龙虎榜买入额}
+      - {name: l_sell, type: number, meaning: 龙虎榜卖出额}
+      - {name: net_amount, type: number, meaning: 净额}
+      - {name: reason, type: string, meaning: 上榜原因}
+    field_source: "tushare.top_list"
+    indexes:
+      - {fields: [trade_date, ts_code]}
+      - {fields: [ts_code, trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "同一股票同一天可能有多条 reason，自然键要带 reason。"
+      - "T 日盘后公布，T+1 竞价前可用。"
+    links:
+      pipelines: [dragon_tiger_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.top_inst
+    title: 龙虎榜机构/营业部席位
+    description: "Tushare top_inst 的龙虎榜席位明细，含营业部/机构买卖额与净买；用于游资识别与首板上下文。"
+    used_for: "游资席位识别、首板上下文、龙虎榜归因"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_dragon_tiger_sync], kind: repo}
+    producer:
+      pipelines: [dragon_tiger_sync]
+      source: "tushare.top_inst"
+      schedule: "工作日 19:10"
+    consumers:
+      repos: [quant-data-engine, quant-scorer, quantFinance]
+      tabs: [limit-up-ladder, hot-stock]
+    grain: "每个 (trade_date, ts_code, exalter, side, reason) 一条"
+    primary_key: [trade_date, ts_code, exalter, side, reason]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: exalter, type: string, meaning: 营业部/机构名称}
+      - {name: buy, type: number, meaning: 买入额}
+      - {name: sell, type: number, meaning: 卖出额}
+      - {name: net_buy, type: number, meaning: 净买入}
+      - {name: buy_rate, type: number, meaning: 买入占比}
+      - {name: sell_rate, type: number, meaning: 卖出占比}
+      - {name: side, type: string, meaning: 买卖方向}
+      - {name: reason, type: string, meaning: 上榜原因}
+    field_source: "tushare.top_inst"
+    indexes:
+      - {fields: [trade_date, ts_code]}
+      - {fields: [exalter, trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "exalter=机构专用 在同票同 side 同 reason 下会重复（不同席位），不能按自然键 upsert。"
+      - "两表按 trade_date delete+insert，重跑幂等。"
+    links:
+      pipelines: [dragon_tiger_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.fund_holdings
+    title: 公募基金持仓
+    description: "Tushare fund_portfolio 的公募基金持仓明细，含持仓股数、市值与占净值/流通股比例；公募库存与抄作业的来源。"
+    used_for: "公募库存、抄作业、机构持仓分析"
+    domain: fund
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_fund_portfolio_sync], kind: repo}
+    producer:
+      pipelines: [fund_portfolio]
+      source: "tushare.fund_portfolio"
+      schedule: "财报季盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      tabs: [fund-inventory, fund-copywork, institutional-holdings]
+    grain: "每个 (fund ts_code, end_date, symbol, ann_date) 一条"
+    primary_key: [ts_code, end_date, symbol, ann_date]
+    date_field: end_date
+    date_kind: period_end
+    fields:
+      - {name: ts_code, type: string, meaning: 基金代码}
+      - {name: end_date, type: string, meaning: 报告期}
+      - {name: ann_date, type: string, meaning: 公告日期}
+      - {name: symbol, type: string, meaning: 持仓股票代码}
+      - {name: amount, type: number, unit: 股, meaning: 持仓股数}
+      - {name: mkv, type: number, unit: 元, meaning: 持仓市值}
+      - {name: stk_mkv_ratio, type: number, unit: "%", meaning: 占基金净值比例}
+      - {name: stk_float_ratio, type: number, unit: "%", meaning: 占流通股比例}
+    field_source: "tushare.fund_portfolio"
+    indexes:
+      - {fields: [ts_code, end_date, symbol]}
+      - {fields: [ann_date]}
+      - {fields: [symbol]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "PIT 以 ann_date 为准；同一报告期可能有多次公告。"
+      - "4.77M 条 / 1.1GB，查询务必带 ts_code 或 end_date。"
+    links:
+      pipelines: [fund_portfolio]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.fund_basic
+    title: 公募基金基础信息
+    description: "公募基金名称、类型、管理人、托管人、成立/上市日期与状态；基金 universe 的参考快照。"
+    used_for: "基金 universe、类型筛选、基金库存"
+    domain: fund
+    layer: reference
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_fund_basic_sync], kind: repo}
+    producer:
+      pipelines: [fund_basic]
+      source: "tushare.fund_basic"
+      schedule: "不定期（上市/变更）"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      tabs: [fund-inventory, fund-copywork]
+    grain: "每个基金 ts_code 一条（快照）"
+    primary_key: [ts_code]
+    date_field: updated_at
+    date_kind: bson_date
+    fields:
+      - {name: ts_code, type: string, meaning: 基金代码}
+      - {name: name, type: string, meaning: 基金名称}
+      - {name: fund_type, type: string, meaning: 基金类型}
+      - {name: management, type: string, meaning: 管理人}
+      - {name: custodian, type: string, meaning: 托管人}
+      - {name: found_date, type: string, meaning: 成立日期}
+      - {name: list_date, type: string, meaning: 上市日期}
+      - {name: status, type: string, meaning: 状态}
+    field_source: "tushare.fund_basic"
+    indexes:
+      - {fields: [ts_code]}
+      - {fields: [fund_type, invest_type]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "参考快照，历史变更不保留。"
+    links:
+      pipelines: [fund_basic]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.share_float
+    title: 限售股解禁
+    description: "限售股解禁明细，含解禁日、解禁股数与占比、股东名称；用于事件风险与供给冲击研究。"
+    used_for: "解禁风险、供给冲击、事件研究"
+    domain: ownership
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_shareholder_event_sync], kind: repo}
+    producer:
+      pipelines: [shareholder_event_sync]
+      source: "tushare.share_float"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quant-data-engine, quant-scorer, quantFinance]
+      tabs: [corporate-events, stock-workbench]
+    grain: "每个 (ts_code, float_date, holder_name, share_type) 一条"
+    primary_key: [ts_code, float_date, holder_name, share_type]
+    date_field: float_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: ann_date, type: string, meaning: 公告日期}
+      - {name: float_date, type: string, meaning: 解禁日期}
+      - {name: float_share, type: number, unit: 股, meaning: 解禁股数}
+      - {name: float_ratio, type: number, unit: "%", meaning: 解禁比例}
+      - {name: holder_name, type: string, meaning: 股东名称}
+      - {name: share_type, type: string, meaning: 股份类型}
+    field_source: "tushare.share_float"
+    indexes:
+      - {fields: [ts_code, float_date]}
+      - {fields: [float_date]}
+      - {fields: [ann_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "float_date 是未来日期，属于前瞻数据；事件研究不能用公告日替代。"
+    links:
+      pipelines: [shareholder_event_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.sw_daily
+    title: 申万行业指数日线
+    description: "申万行业指数日线 OHLCV 与 PE/PB/市值；行业轮动、申万树与行业强弱的数据源。"
+    used_for: "行业轮动、申万行业研究、行业强弱"
+    domain: sector
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_sw_industry_backfill], kind: repo}
+    producer:
+      pipelines: []
+      source: "tushare.sw_daily"
+      schedule: "回补任务；200 次/分钟限流"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      tabs: [shenwan-index, market-trend]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 申万行业指数代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: name, type: string, meaning: 行业名称}
+      - {name: open, type: number, meaning: 开盘点位}
+      - {name: high, type: number, meaning: 最高点位}
+      - {name: low, type: number, meaning: 最低点位}
+      - {name: close, type: number, meaning: 收盘点位}
+      - {name: vol, type: number, meaning: 成交量}
+      - {name: pe, type: number, meaning: 市盈率}
+      - {name: pb, type: number, meaning: 市净率}
+    field_source: "tushare.sw_daily"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "申万版本（SW2021）要固定；分类/成分变更会影响历史可比性。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.market_spectrum
+    title: 市场阴阳谱（日频）
+    description: "全市场 MA 上下分布、阴阳谱与涨跌分布，用于判断市场广度与结构强弱。"
+    used_for: "市场广度、阴阳谱、结构强弱"
+    domain: market
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [analyze_market_sentiment], kind: repo}
+    producer:
+      pipelines: [market_sentiment]
+      source: "由 volume_price 等计算"
+      schedule: "盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer, data-access-lib]
+      tabs: [spectrum, market-regime, market-trend]
+    grain: "每个 (trade_date, granularity, ma_period) 一条"
+    primary_key: [trade_date, granularity, ma_period]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: granularity, type: string, meaning: 粒度}
+      - {name: ma_period, type: number, meaning: 均线周期}
+      - {name: above_ma_count, type: number, meaning: 均线上方只数}
+      - {name: below_ma_count, type: number, meaning: 均线下方只数}
+      - {name: total_stocks, type: number, meaning: 总样本数}
+      - {name: yang_spectrum, type: number, meaning: 阳谱比例}
+      - {name: yin_spectrum, type: number, meaning: 阴谱比例}
+      - {name: distribution, type: object, meaning: 涨跌分布明细}
+    indexes:
+      - {fields: [trade_date, granularity, ma_period]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "distribution 是嵌套对象；unnest 后再聚合。"
+    links:
+      pipelines: [market_sentiment]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.margin_market_daily
+    title: 沪深两融汇总
+    description: "按交易所汇总的两融余额与融资买入/偿还，市场统计与杠杆情绪的数据源。"
+    used_for: "两融余额、杠杆情绪、市场统计"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_margin_sync], kind: repo}
+    producer:
+      pipelines: [margin_sync]
+      source: "tushare.margin"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer]
+      tabs: [market-stats, market-regime]
+    grain: "每个 (trade_date, exchange_id) 一条"
+    primary_key: [trade_date, exchange_id]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: exchange_id, type: string, meaning: 交易所（SSE/SZSE/BSE）}
+      - {name: rzye, type: number, meaning: 融资余额}
+      - {name: rqye, type: number, meaning: 融券余额}
+      - {name: rzrqye, type: number, meaning: 两融余额}
+      - {name: rzmre, type: number, meaning: 融资买入额}
+      - {name: rzche, type: number, meaning: 融资偿还额}
+      - {name: rqmcl, type: number, meaning: 融券卖出量}
+    field_source: "tushare.margin"
+    indexes:
+      - {fields: [trade_date, exchange_id]}
+      - {fields: [exchange_id, trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "范围含北交所；与只算沪深的口径不同，跨报告比较先确认。"
+    links:
+      pipelines: [margin_sync]
+      metrics: [margin_balance]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.limit_up_ladder
+    title: 连板天梯
+    description: "每个交易日一份连板天梯汇总，含分层、情绪指标与板块排行；打板情绪与题材强弱的入口。"
+    used_for: "连板梯队、情绪指标、板块排行"
+    domain: sector
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_ladder_sync], kind: repo}
+    producer:
+      pipelines: []
+      source: "由 daily_limit_up 等计算"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quant-data-engine, quantFinance]
+      tabs: [limit-up-ladder, market-analysis]
+    grain: "每个 trade_date 一条"
+    primary_key: [date]
+    date_field: date
+    date_kind: date_string
+    fields:
+      - {name: date, type: string, meaning: 交易日}
+      - {name: indicators, type: object, meaning: 情绪指标（涨停数/晋级率/最高板等）}
+      - {name: sector_ranking, type: array, meaning: 板块排行}
+      - {name: tiers, type: object, meaning: 分层与个股列表}
+    indexes:
+      - {fields: [date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "indicators/tiers 是嵌套对象，字段结构随版本变化；消费方要容错。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.industry_limitup_stats
+    title: 行业涨停统计
+    description: "按行业与周期统计的涨停数量、活跃天数与均值；涨停板板块分析与行业情绪。"
+    used_for: "行业涨停强度、板块情绪、涨停板分析"
+    domain: sector
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_ladder_sync], kind: repo}
+    producer:
+      pipelines: []
+      source: "由 daily_limit_up 计算"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-data-engine]
+      tabs: [limit-up-ladder]
+    grain: "每个 (date, industry_name, period) 一条"
+    primary_key: [date, industry_name, period]
+    date_field: date
+    date_kind: date_string
+    fields:
+      - {name: date, type: string, meaning: 交易日}
+      - {name: industry_name, type: string, meaning: 行业名称}
+      - {name: period, type: string, meaning: 统计周期}
+      - {name: avg_limitups, type: number, meaning: 平均涨停数}
+      - {name: days_active, type: number, meaning: 活跃天数}
+      - {name: max_limitups, type: number, meaning: 最大涨停数}
+      - {name: total_limitups, type: number, meaning: 累计涨停数}
+    indexes:
+      - {fields: [industry_name, period, date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "period 口径要先确认；不同周期不可直接相加。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.tick_features_1m
+    title: 1 分钟 tick 特征
+    description: "由逐笔/tick 聚合的分钟级微观结构特征，含买卖量、价差、订单簿与净流；研究性特征集合。"
+    used_for: "微观结构因子、tick 研究、模型特征"
+    domain: market
+    layer: feature
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_tick_features_backfill], kind: repo}
+    producer:
+      pipelines: []
+      source: "tick/逐笔聚合"
+      schedule: "回补/研究任务"
+    consumers:
+      repos: [quant-factor-research, quant-model-platform, quant-scorer]
+      tabs: [factor-registry, model-training]
+    grain: "每个 (symbol, minute) 一条"
+    primary_key: [symbol, minute]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: symbol, type: string, meaning: 证券代码}
+      - {name: minute, type: string, meaning: 分钟时间戳}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: last_price, type: number, meaning: 最新价}
+      - {name: vwap, type: number, meaning: VWAP}
+      - {name: volume_sum, type: number, meaning: 分钟成交量}
+      - {name: amount_sum, type: number, meaning: 分钟成交额}
+      - {name: net_flow_ratio, type: number, meaning: 净流入比例}
+      - {name: spread_mean, type: number, meaning: 平均价差}
+      - {name: tick_count, type: number, meaning: tick 数}
+      - {name: feature_version, type: string, meaning: 特征版本}
+    indexes:
+      - {fields: [symbol, minute]}
+      - {fields: [trade_date, symbol]}
+    retention: {kind: undecided, note: "1.7GB / 261万条；研究特征保留窗口待定"}
+    sensitivity: internal
+    caveats:
+      - "feature_version 不同版本不可直接混用。"
+      - "研究性特征，生产评分不直接依赖。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.earnings_report_rc
+    title: 卖方盈利预测与评级
+    description: "Tushare report_rc 的卖方研报预测、评级与目标价；分析师预期因子与财报猎手。"
+    used_for: "分析师预期、评级变化、盈利预测"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_earnings_sync], kind: repo}
+    producer:
+      pipelines: [earnings_sync]
+      source: "tushare.report_rc"
+      schedule: "财报季盘后"
+    consumers:
+      repos: [quant-model-platform, quantFinance, quant-factor-research]
+      tabs: [earnings-hunter, factor-registry]
+    grain: "每个 (ts_code, report_date, org_name, quarter) 一条"
+    primary_key: [ts_code, report_date, org_name, quarter]
+    date_field: report_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: report_date, type: string, meaning: 研报日期}
+      - {name: org_name, type: string, meaning: 机构名称}
+      - {name: quarter, type: string, meaning: 预测季度}
+      - {name: eps, type: number, meaning: 预测 EPS}
+      - {name: np, type: number, meaning: 预测净利润}
+      - {name: pe, type: number, meaning: 预测 PE}
+      - {name: roe, type: number, meaning: 预测 ROE}
+      - {name: rating, type: string, meaning: 评级}
+      - {name: tp, type: number, meaning: 目标价}
+    field_source: "tushare.report_rc"
+    indexes:
+      - {fields: [report_date]}
+      - {fields: [ts_code, report_date, org_name, quarter]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "report_date 是研报发布日，属于 PIT；不能用 end_date 替代。"
+      - "Tushare report_rc 单次上限 5000 行，回补可能截断。"
+    links:
+      pipelines: [earnings_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.auction_snapshots
+    title: 集合竞价快照
+    description: "开盘集合竞价期间的逐笔/快照数据，含买卖盘口、累计成交量与参考价；首板与竞价策略的原始层。"
+    used_for: "竞价强度、首板候选、开盘择时"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_auction_live_capture, run_auction_backfill], kind: repo}
+    producer:
+      pipelines: []
+      source: "miniQMT/大 QMT 竞价行情"
+      schedule: "盘前采集 + 回补"
+    consumers:
+      repos: [quant-data-engine, quant-factor-research]
+      tabs: [limit-up-ladder]
+    grain: "每个 (symbol, ts) 快照一条"
+    primary_key: [symbol, ts]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: symbol, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: ts, type: string, meaning: 快照时间戳}
+      - {name: last_price, type: number, meaning: 最新价}
+      - {name: ref_price, type: number, meaning: 参考价}
+      - {name: volume, type: number, meaning: 成交量}
+      - {name: amount_cum, type: number, meaning: 累计成交额}
+      - {name: bid_price, type: array, meaning: 买盘价格}
+      - {name: ask_price, type: array, meaning: 卖盘价格}
+      - {name: phase, type: string, meaning: 竞价阶段}
+    indexes:
+      - {fields: [symbol, ts]}
+      - {fields: [trade_date, symbol]}
+    retention: {kind: undecided, note: "501MB / 74.8万条；保留窗口待定"}
+    sensitivity: internal
+    caveats:
+      - "盘口数组长度不固定；解析时按最小长度对齐。"
+      - "phase 区分竞价阶段，跨阶段不可直接拼接。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.stock_weekly
+    title: 股票周线
+    description: "Tushare weekly 的股票周线 OHLCV；周线 K 线与中周期研究。"
+    used_for: "周线 K 线、中周期趋势"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_stock_weekly], kind: repo}
+    producer:
+      pipelines: [stock_weekly]
+      source: "tushare.weekly"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer, data-access-lib]
+      tabs: [stock-workbench, kline-comparison]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 周内最后交易日}
+      - {name: open, type: number, unit: 元, meaning: 周开盘价}
+      - {name: high, type: number, unit: 元, meaning: 周最高价}
+      - {name: low, type: number, unit: 元, meaning: 周最低价}
+      - {name: close, type: number, unit: 元, meaning: 周收盘价}
+      - {name: volume, type: number, unit: 手, meaning: 周成交量}
+      - {name: amount, type: number, unit: 千元, meaning: 周成交额}
+    field_source: "tushare.weekly"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "trade_date 是组内最后一个交易日；K 线 tooltip 用 dataIndex 回查。"
+    links:
+      pipelines: [stock_weekly]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.stock_monthly
+    title: 股票月线
+    description: "Tushare monthly 的股票月线 OHLCV；月线 K 线与长周期研究。"
+    used_for: "月线 K 线、长周期趋势"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_stock_monthly], kind: repo}
+    producer:
+      pipelines: [stock_monthly]
+      source: "tushare.monthly"
+      schedule: "工作日盘后"
+    consumers:
+      repos: [quantFinance, quant-scorer, data-access-lib]
+      tabs: [stock-workbench, kline-comparison]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: trade_date, type: string, meaning: 月内最后交易日}
+      - {name: open, type: number, unit: 元, meaning: 月开盘价}
+      - {name: high, type: number, unit: 元, meaning: 月最高价}
+      - {name: low, type: number, unit: 元, meaning: 月最低价}
+      - {name: close, type: number, unit: 元, meaning: 月收盘价}
+      - {name: volume, type: number, unit: 手, meaning: 月成交量}
+      - {name: amount, type: number, unit: 千元, meaning: 月成交额}
+    field_source: "tushare.monthly"
+    indexes:
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "trade_date 是组内最后一个交易日；K 线 tooltip 用 dataIndex 回查。"
+    links:
+      pipelines: [stock_monthly]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  # ── quant_realtime ───────────────────────────────────────────────────────
+
+  - key: quant_realtime.volume_price_realtime_latest
+    title: 实时行情最新快照
+    description: "盘中每 60s 覆盖更新的最新股票/ETF行情快照，含 OHLC、盘口一档与成交额；不是历史序列。"
+    used_for: "自选/工作台实时行情、盘中成交额、盘中强弱"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_realtime_bridge, realtime_daily_k_postprocess], kind: repo}
+    producer:
+      pipelines: []
+      source: "miniQMT/大 QMT tick"
+      schedule: "盘中 60s"
+    consumers:
+      repos: [quantFinance, quant-data-engine]
+      apis: ["/realtime/", "/market-intraday/"]
+      tabs: [watchlist, stock-workbench, market-intraday]
+    grain: "每个 symbol 一条（最新快照）"
+    primary_key: [symbol]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: symbol, type: string, meaning: 证券代码}
+      - {name: asset_type, type: string, meaning: 资产类型}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: snapshot_time, type: string, meaning: 快照时间}
+      - {name: last_price, type: number, meaning: 最新价}
+      - {name: open, type: number, meaning: 开盘价}
+      - {name: high, type: number, meaning: 最高价}
+      - {name: low, type: number, meaning: 最低价}
+      - {name: close, type: number, meaning: 最新收盘价}
+      - {name: volume, type: number, meaning: 成交量}
+      - {name: realtime_amount_yuan, type: number, unit: 元, meaning: 实时成交额}
+      - {name: realtime_bid_price1, type: number, meaning: 买一价}
+      - {name: realtime_ask_price1, type: number, meaning: 卖一价}
+    indexes:
+      - {fields: [symbol]}
+      - {fields: [snapshot_time]}
+    retention: {kind: latest_only, note: "只保留最新快照；历史在 volume_price/etf_daily"}
+    sensitivity: internal
+    caveats:
+      - "ETF 也写这里（自选/策略/计划 universe）；volume_price 由 sink 守为纯股票。"
+      - "盘中数据，收盘后不作为历史行情使用。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_realtime.realtime_sector_strength
+    title: 盘中板块强弱快照
+    description: "每 2 分钟的全市场/板块强弱快照，含均线上方比例、涨跌分布、资金与成交额；盘中强弱看板的核心。"
+    used_for: "盘中板块强弱、市场宽度、盘中风控"
+    domain: sector
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [realtime_daily_k_postprocess, realtime_sector_strength], kind: repo}
+    producer:
+      pipelines: []
+      source: "由 volume_price_realtime_latest 计算"
+      schedule: "盘中 2 分钟"
+    consumers:
+      repos: [quantFinance, quant-data-engine]
+      apis: ["/market-intraday/"]
+      tabs: [market-intraday, market-trend]
+    grain: "每个 (trade_date, snapshot_time, level, sector_code, ma_period) 一条"
+    primary_key: [trade_date, snapshot_time, level, sector_code, ma_period]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: snapshot_time, type: string, meaning: 快照时间}
+      - {name: level, type: string, meaning: 板块层级}
+      - {name: sector_code, type: string, meaning: 板块代码}
+      - {name: sector_name, type: string, meaning: 板块名称}
+      - {name: ma_period, type: number, meaning: 均线周期}
+      - {name: positive_count, type: number, meaning: 上涨只数}
+      - {name: positive_ratio, type: number, meaning: 上涨比例}
+      - {name: above_ma_ratio, type: number, meaning: 均线上方比例}
+      - {name: total_amount_yuan, type: number, unit: 元, meaning: 板块成交额}
+    indexes:
+      - {fields: [snapshot_time, level]}
+      - {fields: [trade_date, level, sector_code, snapshot_time]}
+      - {fields: [snapshot_time, level, sector_code, ma_period]}
+    retention: {kind: undecided, note: "5.96GB / 909万条，占 quant_realtime 99%；90/180 天 rolling 待决策"}
+    sensitivity: internal
+    caveats:
+      - "5.96GB 是当前最大实时集合；先定 retention 再谈扩容。"
+      - "snapshot_time 是字符串，排序前确认格式。"
+      - "MA 周期多值共存，查询必须带 ma_period。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_realtime.market_spectrum_realtime_daily
+    title: 盘中全市场阴阳谱快照
+    description: "由盘中全市场日 K 计算的全市场 MA5/MA30 阴阳谱快照，含覆盖率与质量标记；盘中广度判断。"
+    used_for: "盘中市场广度、阴阳谱、风控阈值"
+    domain: market
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_realtime_daily_k_sync, realtime_daily_k_postprocess], kind: repo}
+    producer:
+      pipelines: []
+      source: "由盘中全市场日 K 计算"
+      schedule: "盘中"
+    consumers:
+      repos: [quantFinance, quant-data-engine]
+      apis: ["/market-intraday/"]
+      tabs: [realtime-spectrum, market-intraday]
+    grain: "每个 (trade_date, ma_period, granularity, snapshot_time) 一条"
+    primary_key: [trade_date, ma_period, granularity, snapshot_time]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: snapshot_time, type: string, meaning: 快照时间}
+      - {name: ma_period, type: number, meaning: 均线周期}
+      - {name: above_ma_count, type: number, meaning: 均线上方只数}
+      - {name: below_ma_count, type: number, meaning: 均线下方只数}
+      - {name: total_stocks, type: number, meaning: 样本数}
+      - {name: coverage_ratio, type: number, meaning: 覆盖率}
+      - {name: quality_passed, type: boolean, meaning: 质量门是否通过}
+      - {name: yang_spectrum, type: number, meaning: 阳谱比例}
+      - {name: yin_spectrum, type: number, meaning: 阴谱比例}
+    indexes:
+      - {fields: [trade_date, ma_period, granularity]}
+      - {fields: [snapshot_trade_date, snapshot_time]}
+    retention: {kind: undecided, note: "11MB / 1.9万条；rolling 窗口待定"}
+    sensitivity: internal
+    caveats:
+      - "quality_passed=false 的快照不能用于信号；先过滤。"
+      - "coverage_ratio 是样本覆盖，不是全市场比例。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_realtime.index_realtime_snapshots
+    title: 宽基指数盘中快照
+    description: "9 个宽基指数每 2 分钟的盘中快照，含最新价、涨跌、区间位置与成交额；喂盘中强弱与市场异动。"
+    used_for: "指数盘中强弱、市场异动、风控"
+    domain: index
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_index_quote_poller], kind: repo}
+    producer:
+      pipelines: []
+      source: "miniQMT/大 QMT 指数行情"
+      schedule: "盘中 2 分钟"
+    consumers:
+      repos: [quantFinance, quant-data-engine]
+      apis: ["/market-intraday/"]
+      tabs: [market-intraday, market-risk]
+    grain: "每个 (ts_code, snapshot_time) 一条"
+    primary_key: [ts_code, snapshot_time]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 指数代码}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: snapshot_time, type: string, meaning: 快照时间}
+      - {name: last_price, type: number, meaning: 最新点位}
+      - {name: pct_chg, type: number, unit: "%", meaning: 涨跌幅}
+      - {name: intraday_move, type: number, meaning: 盘中振幅}
+      - {name: range_pos, type: number, meaning: 区间位置}
+      - {name: amount, type: number, meaning: 成交额}
+    indexes:
+      - {fields: [ts_code, snapshot_time]}
+      - {fields: [snapshot_time]}
+      - {fields: [trade_date]}
+    retention: {kind: undecided, note: "12MB / 3万条；rolling 窗口待定"}
+    sensitivity: internal
+    caveats:
+      - "只覆盖 9 个宽基，不是全指数 universe。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_realtime.market_turnover_intraday
+    title: 盘中成交额水位
+    description: "盘中按交易所/板块汇总的成交额快照，含北交所与全市场合计；成交额水位与市场异动。"
+    used_for: "盘中成交额、量能水位、市场异动"
+    domain: market
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_market_turnover_intraday], kind: repo}
+    producer:
+      pipelines: []
+      source: "由 volume_price_realtime_latest 计算"
+      schedule: "盘中"
+    consumers:
+      repos: [quantFinance, quant-data-engine]
+      apis: ["/market-stats/"]
+      tabs: [market-volume, market-intraday]
+    grain: "每个 (trade_date, snapshot_time) 一条"
+    primary_key: [trade_date, snapshot_time]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: snapshot_time, type: string, meaning: 快照时间}
+      - {name: total, type: number, unit: 元, meaning: 全市场成交额}
+      - {name: sh, type: number, unit: 元, meaning: 沪市成交额}
+      - {name: sz, type: number, unit: 元, meaning: 深市成交额}
+      - {name: bse, type: number, unit: 元, meaning: 北交所成交额}
+      - {name: star, type: number, unit: 元, meaning: 科创板成交额}
+      - {name: n_stocks, type: number, meaning: 样本只数}
+      - {name: coverage, type: string, meaning: 覆盖说明}
+    indexes:
+      - {fields: [trade_date, snapshot_time]}
+    retention: {kind: undecided, note: "2MB / 8千条；rolling 窗口待定"}
+    sensitivity: internal
+    caveats:
+      - "coverage 是文本说明；不要当比例字段。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_realtime.bigqmt_shadow_snapshots
+    title: Big QMT 影子桥快照
+    description: "Big QMT 影子桥的同步快照摘要，记录期望/实际同步只数与覆盖率；桥运维与数据完整性排查。"
+    used_for: "影子桥健康、覆盖率、排障"
+    domain: ops
+    layer: ops
+    status: active
+    owner: {repo: quant-data-engine, tasks: [shadow_sink], kind: repo}
+    producer:
+      pipelines: []
+      source: "Big QMT shadow bridge"
+      schedule: "盘中"
+    consumers:
+      repos: [quant-data-engine]
+      tabs: [admin]
+    grain: "每次同步一条"
+    primary_key: [trade_date, snapshot_time]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: snapshot_time, type: string, meaning: 快照时间}
+      - {name: expected_symbols, type: number, meaning: 期望同步只数}
+      - {name: synced_symbols, type: number, meaning: 实际同步只数}
+      - {name: coverage_ratio, type: number, meaning: 覆盖率}
+      - {name: status, type: string, meaning: 状态}
+      - {name: source_mode, type: string, meaning: 源模式}
+    indexes:
+      - {fields: [trade_date, snapshot_time]}
+    retention: {kind: undecided, note: "191 条；运维审计，保留窗口待定"}
+    sensitivity: admin_only
+    caveats:
+      - "只用于运维排查，不进入业务计算。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_realtime.bridge_heartbeat_alerts
+    title: 桥心跳告警
+    description: "miniQMT/Big QMT 桥心跳异常事件，记录 OUTAGE/恢复与 gap 时长；桥稳定性与数据中断排查。"
+    used_for: "桥心跳监控、中断归因、运维告警"
+    domain: ops
+    layer: ops
+    status: active
+    owner: {repo: quant-data-engine, tasks: [watch_bridge_heartbeat], kind: repo}
+    producer:
+      pipelines: []
+      source: "bridge heartbeat monitor"
+      schedule: "常驻/2 分钟"
+    consumers:
+      repos: [quant-data-engine, quant-infrastructure]
+      tabs: [admin]
+    grain: "每个事件一条"
+    primary_key: [ts, event]
+    date_field: ts
+    date_kind: bson_date
+    fields:
+      - {name: ts, type: date, meaning: 事件时间}
+      - {name: event, type: string, meaning: 事件类型}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: last_snapshot, type: string, meaning: 最后快照时间}
+      - {name: detail, type: string, meaning: 详情}
+    indexes:
+      - {fields: [ts]}
+    retention: {kind: undecided, note: "75 条；运维审计，保留窗口待定"}
+    sensitivity: admin_only
+    caveats:
+      - "只用于运维，不参与行情计算。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_realtime.turnover_alerts
+    title: 成交额水位告警状态
+    description: "成交额水位告警的去重状态，按 (trade_date, stage) 记录是否已发送；保证容器重启不重复告警。"
+    used_for: "成交额告警去重、运维状态"
+    domain: ops
+    layer: ops
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_market_turnover_intraday], kind: repo}
+    producer:
+      pipelines: []
+      source: "market turnover alerts"
+      schedule: "盘中"
+    consumers:
+      repos: [quant-data-engine]
+      tabs: [admin]
+    grain: "每个 (trade_date, stage) 一条"
+    primary_key: [trade_date, stage]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: stage, type: string, meaning: 告警阶段}
+      - {name: ratio, type: number, meaning: 水位比例}
+      - {name: sent, type: boolean, meaning: 是否已发送}
+      - {name: updated_at, type: date, meaning: 更新时间}
+    indexes:
+      - {fields: [trade_date, stage]}
+    retention: {kind: latest_only, note: "按日状态，历史可清理"}
+    sensitivity: admin_only
+    caveats:
+      - "状态集合，不是业务数据。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  # ── quant_ml ─────────────────────────────────────────────────────────────
+
+  - key: quant_ml.model_predictions
+    title: 模型 shadow 预测分
+    description: "模型对指数成分股的每日预测分，按 model/prediction_set/trade_date/ts_code 存储；只服务模型评分与组合研究，不影响 stock_scores。"
+    used_for: "模型评分、shadow 跟踪、组合研究"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quant-model-platform, tasks: [workers.shadow_loop], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-model-platform shadow loop"
+      schedule: "每日 shadow"
+    consumers:
+      repos: [quant-scorer, quant-portfolio, quantFinance]
+      apis: ["/model-scores/"]
+      tabs: [model-scores, portfolio-research]
+    grain: "每个 (model_id, trade_date, ts_code) 一条"
+    primary_key: [model_id, trade_date, ts_code]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: prediction_id, type: string, meaning: 预测 ID}
+      - {name: model_id, type: string, meaning: 模型 ID}
+      - {name: prediction_set_id, type: string, meaning: 预测集 ID}
+      - {name: snapshot_id, type: string, meaning: 数据集快照 ID}
+      - {name: index_code, type: string, meaning: 指数池}
+      - {name: trade_date, type: string, meaning: 交易日}
+      - {name: ts_code, type: string, meaning: 股票代码}
+      - {name: score, type: number, meaning: 模型分数}
+      - {name: shadow, type: boolean, meaning: 是否 shadow}
+    indexes:
+      - {fields: [model_id, trade_date, ts_code]}
+      - {fields: [trade_date]}
+      - {fields: [prediction_set_id, trade_date, ts_code]}
+    retention: {kind: undecided, note: "836MB / 224万条；shadow 历史保留窗口待定"}
+    sensitivity: internal
+    caveats:
+      - "created_at 是真 UTC；展示时按平台 UTC 约定处理。"
+      - "shadow=true 不代表可交易；模型状态见 models。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.model_training_jobs
+    title: 模型训练任务
+    description: "模型训练 job 的队列与状态，含参数、进度、心跳、错误与结果 ID；模型工厂的任务视图。"
+    used_for: "训练任务队列、进度、失败排查"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quant-model-platform, tasks: [workers.run_loop], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-api POST /api/model-training/jobs"
+      schedule: "按需"
+    consumers:
+      repos: [quant-model-platform, quantFinance]
+      apis: ["/model-training/"]
+      tabs: [model-training]
+    grain: "每个 job_id 一条"
+    primary_key: [job_id]
+    date_field: created_at
+    date_kind: bson_date
+    fields:
+      - {name: job_id, type: string, meaning: 任务 ID}
+      - {name: name, type: string, meaning: 任务名称}
+      - {name: status, type: string, meaning: 任务状态}
+      - {name: params, type: object, meaning: 训练参数}
+      - {name: progress_stage, type: string, meaning: 当前阶段}
+      - {name: progress_message, type: string, meaning: 进度消息}
+      - {name: heartbeat_at, type: date, meaning: 心跳时间}
+      - {name: result_id, type: string, meaning: 结果 ID}
+    indexes:
+      - {fields: [job_id]}
+      - {fields: [status, created_at]}
+    retention: {kind: permanent, note: "训练审计"}
+    sensitivity: internal
+    caveats:
+      - "时间字段是真 UTC。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.model_training_results
+    title: 模型训练结果
+    description: "训练 job 的评估结果，含 fold 报告、promotion 判定、baseline IC、artifact 指纹；模型晋级证据。"
+    used_for: "训练评估、模型晋级、artifact 追踪"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quant-model-platform, tasks: [workers.run_loop], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-model-platform trainer"
+      schedule: "按需"
+    consumers:
+      repos: [quant-model-platform, quantFinance]
+      apis: ["/model-training/"]
+      tabs: [model-training, model-scores]
+    grain: "每个 result_id 一条"
+    primary_key: [result_id]
+    date_field: created_at
+    date_kind: bson_date
+    fields:
+      - {name: result_id, type: string, meaning: 结果 ID}
+      - {name: job_id, type: string, meaning: 任务 ID}
+      - {name: snapshot_id, type: string, meaning: 数据快照 ID}
+      - {name: model_kind, type: string, meaning: 模型类型}
+      - {name: fold_reports, type: array, meaning: 折叠评估}
+      - {name: promotion, type: object, meaning: 晋级判定}
+      - {name: baseline_ic, type: object, meaning: 基准 IC}
+      - {name: artifact_hash, type: string, meaning: artifact 哈希}
+    indexes:
+      - {fields: [result_id]}
+      - {fields: [job_id]}
+    retention: {kind: permanent, note: "训练审计"}
+    sensitivity: internal
+    caveats:
+      - "promotion 字段可能为 null；不等于失败。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.models
+    title: 模型注册表
+    description: "模型一等公民文档，记录 state、family、recipe、artifact、验证证据、健康与状态历史；模型评分/晋级的权威来源。"
+    used_for: "模型状态、评分来源、晋级与健康"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quant-model-platform, tasks: [training.registry, shadow.health], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-model-platform lifecycle"
+      schedule: "训练/晋级时"
+    consumers:
+      repos: [quant-model-platform, quant-scorer, quant-portfolio, quantFinance]
+      apis: ["/model-scores/", "/model-training/"]
+      tabs: [model-scores, model-training, portfolio-research]
+    grain: "每个 model_id 一条"
+    primary_key: [model_id]
+    date_field: updated_at
+    date_kind: date_string
+    fields:
+      - {name: model_id, type: string, meaning: 模型 ID}
+      - {name: family_id, type: string, meaning: 模型族}
+      - {name: display_name, type: string, meaning: 展示名}
+      - {name: state, type: string, meaning: 生命周期状态}
+      - {name: accepted, type: boolean, meaning: 是否已接受}
+      - {name: index_code, type: string, meaning: 指数池}
+      - {name: recipe, type: object, meaning: 训练配方}
+      - {name: artifacts, type: array, meaning: artifact 列表}
+      - {name: health, type: object, meaning: 健康度}
+      - {name: state_history, type: array, meaning: 状态历史}
+    indexes:
+      - {fields: [state]}
+      - {fields: [family_id]}
+      - {fields: [index_code]}
+      - {fields: [accepted]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "updated_at 是字符串；不要当 BSON Date 排序。"
+      - "health/latest_prediction_date 是模型活性判据。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.prediction_sets
+    title: 预测集
+    description: "模型预测集元数据，记录 kind/status/窗口/日期范围/预测数量；把同一组预测绑定到模型与数据集。"
+    used_for: "预测集管理、shadow/回填追踪"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quant-model-platform, tasks: [workers.shadow_loop], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-model-platform"
+      schedule: "shadow/回填"
+    consumers:
+      repos: [quant-model-platform, quantFinance]
+      apis: ["/model-scores/"]
+      tabs: [model-scores]
+    grain: "每个 prediction_set_id 一条"
+    primary_key: [prediction_set_id]
+    date_field: updated_at
+    date_kind: bson_date
+    fields:
+      - {name: prediction_set_id, type: string, meaning: 预测集 ID}
+      - {name: model_id, type: string, meaning: 模型 ID}
+      - {name: kind, type: string, meaning: 预测集类型}
+      - {name: status, type: string, meaning: 状态}
+      - {name: first_trade_date, type: string, meaning: 首个交易日}
+      - {name: last_trade_date, type: string, meaning: 最后交易日}
+      - {name: date_count, type: number, meaning: 日期数}
+      - {name: prediction_count, type: number, meaning: 预测条数}
+    indexes:
+      - {fields: [prediction_set_id]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "prediction_count 与 model_predictions 的实际条数可能因清理而不一致。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.dataset_manifests
+    title: 数据集清单
+    description: "训练数据集快照清单，记录 parquet 路径/内容哈希/起止日期/PIT 策略/行数与 QC；模型复现的锚点。"
+    used_for: "数据集复现、训练溯源、QC"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quant-model-platform, tasks: [materialize_snapshot], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant_model_platform.tools.materialize_snapshot"
+      schedule: "训练前/日更 canonical"
+    consumers:
+      repos: [quant-model-platform]
+      tabs: [model-training]
+    grain: "每个 snapshot_id 一条"
+    primary_key: [snapshot_id]
+    date_field: created_at
+    date_kind: bson_date
+    fields:
+      - {name: snapshot_id, type: string, meaning: 快照 ID}
+      - {name: channel, type: string, meaning: 渠道}
+      - {name: index_code, type: string, meaning: 指数池}
+      - {name: content_hash, type: string, meaning: 内容哈希}
+      - {name: parquet_path, type: string, meaning: 本地 parquet 路径}
+      - {name: start_date, type: string, meaning: 起始日}
+      - {name: end_date, type: string, meaning: 结束日}
+      - {name: row_count, type: number, meaning: 行数}
+      - {name: pit_policy, type: string, meaning: PIT 策略}
+      - {name: qc, type: object, meaning: 质量检查}
+    indexes:
+      - {fields: [snapshot_id]}
+      - {fields: [index_code, channel]}
+      - {fields: [content_hash]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "parquet_path 是容器内路径；跨环境不可直接复用。"
+      - "canonical 快照别用于训练，训练用固定 snapshot_id。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.model_shadow_profiles
+    title: Shadow 配置
+    description: "Shadow 运行配置，绑定模型、指数、参数与来源 job；决定 shadow_loop 用哪套 recipe。"
+    used_for: "Shadow 运行、配置审计"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quant-model-platform, tasks: [register_shadow_profile], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-model-platform shadow profile"
+      schedule: "按需"
+    consumers:
+      repos: [quant-model-platform]
+      tabs: [model-training]
+    grain: "每个 profile_id 一条"
+    primary_key: [profile_id]
+    date_field: created_at
+    date_kind: bson_date
+    fields:
+      - {name: profile_id, type: string, meaning: 配置 ID}
+      - {name: model_id, type: string, meaning: 模型 ID}
+      - {name: index_code, type: string, meaning: 指数池}
+      - {name: params, type: object, meaning: 运行参数}
+      - {name: enabled, type: boolean, meaning: 是否启用}
+      - {name: source_job_id, type: string, meaning: 来源训练 job}
+    indexes:
+      - {fields: [profile_id]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "enabled=false 的配置仍在表里；不要按存在性判断启用。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.model_retrain_schedules
+    title: 模型重训计划
+    description: "模型族的自动重训计划，记录 cadence、启用状态、下次运行日与来源 job；模型工厂的定时重训。"
+    used_for: "自动重训、调度审计"
+    domain: ml
+    layer: ml
+    status: active
+    owner: {repo: quantFinance, tasks: [model_retrain_scheduler], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-model-platform retrain scheduler"
+      schedule: "按 cadence"
+    consumers:
+      repos: [quant-model-platform, quantFinance]
+      tabs: [model-training]
+    grain: "每个 schedule_id 一条"
+    primary_key: [schedule_id]
+    date_field: next_run_date
+    date_kind: date_string
+    fields:
+      - {name: schedule_id, type: string, meaning: 计划 ID}
+      - {name: family_id, type: string, meaning: 模型族}
+      - {name: cadence, type: string, meaning: 重训频率}
+      - {name: enabled, type: boolean, meaning: 是否启用}
+      - {name: next_run_date, type: string, meaning: 下次运行日}
+      - {name: source_job_id, type: string, meaning: 来源 job}
+    indexes:
+      - {fields: [schedule_id]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "next_run_date 是日期字符串，不是 BSON Date。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_ml.model_training_worker_status
+    title: 训练 Worker 状态
+    description: "模型训练 worker 的心跳与当前 job；判断 trainer 是否在线、是否卡住。"
+    used_for: "训练 worker 健康、卡死排查"
+    domain: ops
+    layer: ops
+    status: active
+    owner: {repo: quant-model-platform, tasks: [workers.run_loop], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant-model-platform worker heartbeat"
+      schedule: "5s 心跳"
+    consumers:
+      repos: [quant-model-platform, quantFinance]
+      tabs: [admin]
+    grain: "每个 worker_id 一条"
+    primary_key: [worker_id]
+    date_field: last_seen_at
+    date_kind: bson_date
+    fields:
+      - {name: worker_id, type: string, meaning: Worker ID}
+      - {name: worker_type, type: string, meaning: Worker 类型}
+      - {name: status, type: string, meaning: 状态}
+      - {name: last_seen_at, type: date, meaning: 最后心跳}
+      - {name: job_id, type: string, meaning: 当前 job}
+    indexes:
+      - {fields: [worker_id]}
+    retention: {kind: latest_only}
+    sensitivity: admin_only
+    caveats:
+      - "心跳超过阈值即视为不在线。"
+    links: {}
+    reviewed: {by: agent, at: "2026-12-11"}
