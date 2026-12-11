@@ -492,6 +492,104 @@ collections:
       pipelines: [financial_sync]
     reviewed: {by: agent, at: "2026-12-11"}
 
+  - key: quant_data.supply_chain_edge
+    title: 供应链关系边
+    description: "年报披露的前五大客户/供应商关系，按侧拆开并去笛卡尔；对手方自身上市代码与股权关联代码分列存储，原始名称保留。"
+    used_for: "单公司上下游查询、供应链集中度、网络分析"
+    domain: reference
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_supply_chain_import], kind: repo}
+    producer:
+      source: "市售供应链数据集（xlsx/dta）；后续接巨潮年报原文"
+      schedule: "年报季后人工触发 --write"
+    consumers:
+      repos: [quantFinance]
+      apis: ["/stock/{symbol}/workbench/supply-chain"]
+      tabs: [stock-workbench]
+    grain: "每个 (focus_code, year, side, 对手方披露原名) 一条"
+    primary_key: [_id]
+    date_field: year
+    date_kind: none
+    fields:
+      - {name: focus_code, type: string, meaning: 焦点公司 6 位 A 股代码}
+      - {name: year, type: number, meaning: 报告年度}
+      - {name: side, type: string, meaning: sup=上游供应商 / cus=下游客户}
+      - {name: cp_name_raw, type: string, meaning: 披露原文名称，不可改写}
+      - {name: cp_self_codes, type: array, meaning: 对手方自身上市的 A 股代码}
+      - {name: cp_affil_codes, type: array, meaning: 对手方的股权关联方，非对手方本体}
+      - {name: rel_type, type: string, meaning: DIRECT|PARENT|SELF_LOOP|BOTH|UNMAPPED}
+      - {name: amount_wan, type: number, meaning: 采购/销售额（万元）}
+      - {name: pct, type: number, meaning: 占年度采购/销售总额百分比}
+      - {name: quality_flags, type: array, meaning: pct_overflow / amount_pct_mismatch / inferred_rank}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "库内条数为数据商保留条数，不是公司披露条数（000983 FY2025 库内 2+2、年报 5+5）。"
+      - "cp_affil_codes 只用于集团/自环判断；按它 join 财务会落到对手方的股东而不是对手方。"
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.supply_chain_disclosure
+    title: 供应链披露覆盖
+    description: "每个公司-年-侧的已保留条数、占比合计与关联方占比；巨潮年报来源还带前五合计金额与正确 CR5 分母。"
+    used_for: "披露完整度、集中度分母、样本选择控制"
+    domain: reference
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_supply_chain_import], kind: repo}
+    producer:
+      source: "同 supply_chain_edge"
+      schedule: "年报季后人工触发 --write"
+    consumers:
+      repos: [quantFinance]
+      apis: ["/stock/{symbol}/workbench/supply-chain"]
+      tabs: [stock-workbench]
+    grain: "每个 (focus_code, year, side) 一条"
+    primary_key: [_id]
+    date_field: year
+    date_kind: none
+    fields:
+      - {name: n_disclosed, type: number, meaning: 库内保留条数（≠披露条数）}
+      - {name: pct_sum, type: number, meaning: 已保留条数占比合计}
+      - {name: top_total_pct, type: number, meaning: 年报原文前N合计占比，仅巨潮来源}
+      - {name: related_party_pct, type: number, meaning: 年报原文前N中关联方占比，仅巨潮来源}
+      - {name: cus_regime, type: string, meaning: 客户侧 pre2014/post2014 口径标记}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "n_disclosed 是 vendor 保留条数；用作 Heckman 披露变量前必须与年报原文核对。"
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.supply_chain_entity
+    title: 供应链实体主数据
+    description: "上市主体与对手方实体的别名、上市代码与行业/地理属性区间；未解析实体按设计不落 uscc 字段。"
+    used_for: "名称→实体解析、曾用名与上市代码映射"
+    domain: reference
+    layer: reference
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_supply_chain_import], kind: repo}
+    producer:
+      source: "同 supply_chain_edge 的名称与代码列 + 后续工商 USCC"
+      schedule: "随供应链接口导入"
+    consumers:
+      repos: []
+      apis: []
+      tabs: []
+    grain: "每个实体一条（_id = LISTED:<code> 或 USCC:<uscc>）"
+    primary_key: [_id]
+    date_field: none
+    date_kind: none
+    fields:
+      - {name: names, type: array, meaning: 原始名/归一化名/出现年份区间}
+      - {name: listed_codes, type: array, meaning: 该实体的上市代码与有效期}
+      - {name: attr_runs, type: array, meaning: 行业/省市区按年份压缩的区间}
+      - {name: uscc, type: string, meaning: 统一社会信用代码；未知时不落字段}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "5,289 个对手方名称仍无实体 id，按设计留空，不做启发式匹配。"
+    reviewed: {by: agent, at: "2026-12-11"}
+
   - key: quant_data.index_prices
     title: 指数日线行情
     description: "主要宽基/行业指数的日线 OHLCV，是回测基准、指数 K 线与市场状态判断的来源。"
