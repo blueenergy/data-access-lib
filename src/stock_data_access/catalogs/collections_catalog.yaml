@@ -72,12 +72,11 @@ collections:
       repos: [quant-scorer, quant-portfolio, quantFinance, data-access-lib, quant-model-platform]
       apis: ["/records/", "/kline"]
       tabs: [stock-workbench, watchlist, kline-comparison]
-    grain: "每个 (ts_code, trade_date) 一条"
-    primary_key: [ts_code, trade_date]
+    grain: "每个 (symbol, trade_date) 一条；历史文档曾用 ts_code"
+    primary_key: [symbol, trade_date]
     date_field: trade_date
     date_kind: date_string
     fields:
-      - {name: ts_code, type: string, meaning: 证券代码}
       - {name: symbol, type: string, meaning: 带交易所后缀的代码}
       - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
       - {name: open, type: number, unit: 元, meaning: 开盘价（原始价）}
@@ -93,7 +92,6 @@ collections:
       - {name: update_time, type: string, meaning: 最后写入时间}
     field_source: "tushare.daily"
     indexes:
-      - {fields: [ts_code, trade_date]}
       - {fields: [trade_date]}
       - {fields: [symbol, trade_date]}
     retention: {kind: permanent, note: "历史行情不可丢"}
@@ -103,6 +101,7 @@ collections:
       - "trade_date 是字符串，不是 BSON Date。"
       - "amount 为 Tushare 千元口径；realtime_amount_yuan 才是元。"
       - "盘中 realtime_* 字段由 miniQMT/大 QMT 双写，盘后 source=tushare。"
+      - "当前文档以 symbol 为键，ts_code 已不在新文档中；ts_code_1_trade_date_-1 是遗留索引。"
     links:
       pipelines: [stock_daily]
     reviewed: {by: agent, at: "2026-12-11"}
@@ -583,7 +582,7 @@ collections:
       - {name: names, type: array, meaning: 原始名/归一化名/出现年份区间}
       - {name: listed_codes, type: array, meaning: 该实体的上市代码与有效期}
       - {name: attr_runs, type: array, meaning: 行业/省市区按年份压缩的区间}
-      - {name: uscc, type: string, meaning: 统一社会信用代码；未知时不落字段}
+      - {name: uscc, type: string, meaning: 统一社会信用代码；未知时不落字段, optional: true}
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
@@ -1025,8 +1024,9 @@ collections:
       - {name: stk_float_ratio, type: number, unit: "%", meaning: 占流通股比例}
     field_source: "tushare.fund_portfolio"
     indexes:
-      - {fields: [ts_code, end_date, symbol]}
-      - {fields: [ann_date]}
+      - {fields: [ts_code, ann_date, end_date, symbol]}
+      - {fields: [ts_code, end_date]}
+      - {fields: [end_date, symbol]}
       - {fields: [symbol]}
     retention: {kind: permanent}
     sensitivity: internal
@@ -1187,12 +1187,12 @@ collections:
       - {name: yang_spectrum, type: number, meaning: 阳谱比例}
       - {name: yin_spectrum, type: number, meaning: 阴谱比例}
       - {name: distribution, type: object, meaning: 涨跌分布明细}
-    indexes:
-      - {fields: [trade_date, granularity, ma_period]}
+    indexes: []
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
       - "distribution 是嵌套对象；unnest 后再聚合。"
+      - "仅 _id_ 索引；按 trade_date 查会全表扫描（1,184 条，可接受）。"
     links:
       pipelines: [market_sentiment]
     reviewed: {by: agent, at: "2026-12-11"}
@@ -1540,18 +1540,17 @@ collections:
       - {name: asset_type, type: string, meaning: 资产类型}
       - {name: trade_date, type: string, meaning: 交易日}
       - {name: snapshot_time, type: string, meaning: 快照时间}
-      - {name: last_price, type: number, meaning: 最新价}
       - {name: open, type: number, meaning: 开盘价}
       - {name: high, type: number, meaning: 最高价}
       - {name: low, type: number, meaning: 最低价}
-      - {name: close, type: number, meaning: 最新收盘价}
+      - {name: close, type: number, meaning: 最新价/收盘快照价}
       - {name: volume, type: number, meaning: 成交量}
       - {name: realtime_amount_yuan, type: number, unit: 元, meaning: 实时成交额}
       - {name: realtime_bid_price1, type: number, meaning: 买一价}
       - {name: realtime_ask_price1, type: number, meaning: 卖一价}
     indexes:
       - {fields: [symbol]}
-      - {fields: [snapshot_time]}
+      - {fields: [trade_date, snapshot_time]}
     retention: {kind: latest_only, note: "只保留最新快照；历史在 volume_price/etf_daily"}
     sensitivity: internal
     caveats:
@@ -1752,12 +1751,12 @@ collections:
       - {name: coverage_ratio, type: number, meaning: 覆盖率}
       - {name: status, type: string, meaning: 状态}
       - {name: source_mode, type: string, meaning: 源模式}
-    indexes:
-      - {fields: [trade_date, snapshot_time]}
+    indexes: []
     retention: {kind: undecided, note: "191 条；运维审计，保留窗口待定"}
     sensitivity: admin_only
     caveats:
       - "只用于运维排查，不进入业务计算。"
+      - "仅 _id_ 索引；191 条，不做额外索引。"
     links: {}
     reviewed: {by: agent, at: "2026-12-11"}
 
@@ -2024,12 +2023,12 @@ collections:
       - {name: last_trade_date, type: string, meaning: 最后交易日}
       - {name: date_count, type: number, meaning: 日期数}
       - {name: prediction_count, type: number, meaning: 预测条数}
-    indexes:
-      - {fields: [prediction_set_id]}
+    indexes: []
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
       - "prediction_count 与 model_predictions 的实际条数可能因清理而不一致。"
+      - "_id 即 prediction_set_id；仅 _id_ 索引。"
     links: {}
     reviewed: {by: agent, at: "2026-12-11"}
 
@@ -2136,12 +2135,12 @@ collections:
       - {name: enabled, type: boolean, meaning: 是否启用}
       - {name: next_run_date, type: string, meaning: 下次运行日}
       - {name: source_job_id, type: string, meaning: 来源 job}
-    indexes:
-      - {fields: [schedule_id]}
+    indexes: []
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
       - "next_run_date 是日期字符串，不是 BSON Date。"
+      - "_id 即 schedule_id；仅 _id_ 索引。"
     links: {}
     reviewed: {by: agent, at: "2026-12-11"}
 
@@ -2170,11 +2169,11 @@ collections:
       - {name: status, type: string, meaning: 状态}
       - {name: last_seen_at, type: date, meaning: 最后心跳}
       - {name: job_id, type: string, meaning: 当前 job}
-    indexes:
-      - {fields: [worker_id]}
+    indexes: []
     retention: {kind: latest_only}
     sensitivity: admin_only
     caveats:
+      - "_id 即 worker_id；仅 _id_ 索引。"
       - "心跳超过阈值即视为不在线。"
     links: {}
     reviewed: {by: agent, at: "2026-12-11"}
