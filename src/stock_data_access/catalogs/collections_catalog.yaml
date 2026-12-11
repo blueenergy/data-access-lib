@@ -1197,6 +1197,236 @@ collections:
       pipelines: [market_sentiment]
     reviewed: {by: agent, at: "2026-12-11"}
 
+  - key: quant_data.irm_qa
+    title: 投资者互动问答（互动易/上证e互动）
+    description: "深交所互动易与上证e互动的已回复问答原文，按 Tushare irm_qa_sh/sz 核心字段对齐；用于投资者关切、公司口径与事件研究。"
+    used_for: "投资者关切摘要、公司回复口径、持仓/自选证据、事件研究"
+    domain: nlp
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_irm_qa_sync], kind: repo}
+    producer:
+      pipelines: [irm_qa_sync]
+      source: "cninfo 互动易 + 上证e互动"
+      schedule: "工作日 10:35/15:35/16:35/21:35，--lookback-days 3"
+    consumers:
+      repos: [quantAnalyzer, quantFinance, quant-portfolio]
+      apis: []
+      tabs: [sentiment-board]
+    grain: "每条 (source, source_id) 一条；按 dedup_key（问题+回答内容 hash）去重"
+    primary_key: [dedup_key]
+    date_field: answer_date
+    date_kind: date_string
+    fields:
+      - {name: dedup_key, type: string, meaning: 内容 hash 唯一键}
+      - {name: source, type: string, meaning: irm_cninfo / irm_sse}
+      - {name: source_id, type: string, meaning: 平台原始 ID}
+      - {name: ts_code, type: string, meaning: 带交易所后缀的代码}
+      - {name: name, type: string, meaning: 公司简称}
+      - {name: trade_date, type: string, meaning: Tushare 兼容日期；深=问题日、沪=回复日}
+      - {name: answer_date, type: string, meaning: 回复日期 YYYYMMDD（跨源统一用这个）}
+      - {name: q, type: string, meaning: 投资者提问原文}
+      - {name: a, type: string, meaning: 公司回复原文}
+      - {name: q_time, type: string, meaning: 提问时间（北京时间，可能为空）}
+      - {name: pub_time, type: string, meaning: 回复时间（北京时间，可能为空）}
+      - {name: published_at, type: date, meaning: 回复/提问的 UTC 时间}
+      - {name: url, type: string, meaning: 原始问答链接}
+      - {name: sources, type: array, meaning: 已合并的来源列表}
+    indexes:
+      - {fields: [dedup_key], unique: true}
+      - {fields: [ts_code, trade_date]}
+      - {fields: [answer_date]}
+      - {fields: [published_at]}
+    retention: {kind: permanent, note: "问答原文用于事件研究与证据，不删"}
+    sensitivity: internal
+    coverage: partial
+    caveats:
+      - "trade_date 语义随 source 不同：irm_cninfo=问题日期，irm_sse=回复日期；跨源请用 answer_date/published_at。"
+      - "当前 answer_date 仅覆盖最近约 2.5 周；做长期序列需按 answer_date 回补。"
+      - "北交所覆盖仅 1 条，不能当作全市场情绪。"
+      - "SSE 少量 pub_time 为空（相对时间无法解析），但有 answer_date。"
+    links:
+      pipelines: [irm_qa_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.announcements
+    title: 巨潮公告原始层
+    description: "巨潮资讯网全市场公告原文与 PDF 链接，按 Tushare anns_d 字段对齐；与东财事件层 corporate_announcements 互补。"
+    used_for: "公告原文/PDF 证据、事件雷达补漏、事件研究"
+    domain: nlp
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_cninfo_announcement_sync], kind: repo}
+    producer:
+      pipelines: [cninfo_announcement_sync]
+      source: "巨潮资讯网 hisAnnouncement/query"
+      schedule: "工作日 16:45/18:45/20:45 + 每日 08:15 --days 3"
+    consumers:
+      repos: [quantAnalyzer, quantFinance, quant-portfolio]
+      apis: []
+      tabs: [corporate-events]
+    grain: "每条公告一条；按 dedup_key 去重"
+    primary_key: [dedup_key]
+    date_field: ann_date
+    date_kind: date_string
+    fields:
+      - {name: dedup_key, type: string, meaning: 内容 hash 唯一键}
+      - {name: ann_date, type: string, meaning: 公告日期 YYYYMMDD}
+      - {name: ts_code, type: string, meaning: 带交易所后缀的代码}
+      - {name: name, type: string, meaning: 公司简称}
+      - {name: title, type: string, meaning: 公告标题（原始）}
+      - {name: title_norm, type: string, meaning: 归一化标题（去公司前缀/标点，用于与事件层 join）}
+      - {name: url, type: string, meaning: PDF 原文链接}
+      - {name: detail_url, type: string, meaning: 巨潮详情页}
+      - {name: announcement_type_code, type: string, meaning: 巨潮公告类型代码（| 分隔）}
+      - {name: rec_time, type: string, meaning: 巨潮只给日期，恒为 null}
+      - {name: source_meta, type: object, meaning: announcement_id/org_id/announcement_time 等原始字段}
+    indexes:
+      - {fields: [dedup_key], unique: true}
+      - {fields: [ts_code, ann_date]}
+      - {fields: [ann_date]}
+      - {fields: [announcement_type_code]}
+    retention: {kind: permanent, note: "公告原文/PDF 证据"}
+    sensitivity: internal
+    caveats:
+      - "rec_time 恒为 null（CNINFO 只给日期）；精确时间在 source_meta.announcement_time（epoch ms）。"
+      - "当前集合只有当日数据；历史需 --date/--days 回补 3–6 个月。"
+      - "与 corporate_announcements 精确 title 不重叠；需 title_norm（去公司名前缀）后再 join。"
+      - "announcement_type_code 是原始代码，无中文标签。"
+    links:
+      pipelines: [cninfo_announcement_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.corporate_announcements
+    title: 东财公告事件层
+    description: "东方财富公告列表经关键词事件 taxonomy 分类后的公告事件流，含 event_type/direction/importance/stage；用于告警、风控与事件研究。"
+    used_for: "公告事件告警、组合风控、事件研究、corporate-events 页面"
+    domain: market
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_corporate_announcement_sync], kind: repo}
+    producer:
+      pipelines: [corporate_announcement_sync]
+      source: "akshare stock_notice_report（东财公告）"
+      schedule: "工作日 16:40/18:40/20:40 + 每日 08:10 --days 3"
+    consumers:
+      repos: [quantAnalyzer, quant-portfolio, quantFinance]
+      apis: ["/market/corporate-events"]
+      tabs: [corporate-events]
+    grain: "每条公告一条；event_group_key 聚合同一事件"
+    primary_key: [ts_code, ann_date, announcement_id]
+    date_field: ann_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 带交易所后缀的代码}
+      - {name: ann_date, type: string, meaning: 公告日期 YYYYMMDD}
+      - {name: announcement_id, type: string, meaning: 东财公告 ID}
+      - {name: title, type: string, meaning: 公告标题（带公司名前缀）}
+      - {name: title_norm, type: string, meaning: 归一化标题，用于与巨潮 raw 层 join}
+      - {name: event_type, type: string, meaning: 事件类型}
+      - {name: event_stage, type: string, meaning: 事件生命周期阶段}
+      - {name: event_group_key, type: string, meaning: 事件聚合键}
+      - {name: direction, type: string, meaning: 利好/利空/中性}
+      - {name: importance, type: number, meaning: 重要度 1–4}
+      - {name: url, type: string, meaning: 东财公告链接}
+    indexes:
+      - {fields: [ts_code, ann_date]}
+      - {fields: [event_type, ann_date]}
+      - {fields: [event_group_key, alerted_stage_rank]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "公告级不是事件级；同事件会拆成多份公告，用 event_group_key/event_stage 聚合。"
+      - "title 带公司名前缀；与 announcements 做 join 需 title_norm。"
+      - "重要度/方向来自关键词规则，不是 LLM 判定。"
+    links:
+      pipelines: [corporate_announcement_sync]
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.sentiment_docs_raw
+    title: 舆情新闻文本原始层
+    description: "东财个股新闻与 Tushare major_news 的标题/正文/URL 原始层，供情绪面板与 LLM 观点抽取。"
+    used_for: "新闻关键词、LLM 观点抽取、情绪面板"
+    domain: nlp
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [sentiment_demo], kind: repo}
+    producer:
+      pipelines: []
+      source: "akshare stock_news_em + tushare major_news"
+      schedule: "工作日 16:10"
+    consumers:
+      repos: [quantAnalyzer, quantFinance]
+      apis: ["/market/sentiment-board"]
+      tabs: [sentiment-board]
+    grain: "每条新闻一条；按 doc_id（source|url|title|pub_time hash）去重"
+    primary_key: [doc_id]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: doc_id, type: string, meaning: 内容 hash 唯一键}
+      - {name: source, type: string, meaning: eastmoney_stock_news / tushare_major_news}
+      - {name: ts_code, type: string, meaning: 个股代码，市场新闻为空}
+      - {name: title, type: string, meaning: 标题}
+      - {name: content, type: string, meaning: 正文（截断 8000 字）}
+      - {name: url, type: string, meaning: 原文链接}
+      - {name: pub_time_bj, type: string, meaning: 北京时间}
+      - {name: published_at, type: date, meaning: UTC 时间}
+      - {name: trade_date, type: string, meaning: 文章日期 YYYYMMDD}
+    indexes:
+      - {fields: [doc_id], unique: true}
+      - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date, published_at]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "股吧/淘股吧正文未采集；当前只有东财新闻与 Tushare major_news。"
+      - "stock_news_em 每股只返回最近 10 条，trade_date 可能不是当日。"
+    reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.stock_comment_daily
+    title: 东财千股千评日快照
+    description: "东财千股千评全市场日快照：关注指数、机构参与度、综合得分、排名与涨跌，供情绪面板使用。"
+    used_for: "关注度/机构参与度、情绪面板、散点与观察名单"
+    domain: market
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [sentiment_demo], kind: repo}
+    producer:
+      pipelines: []
+      source: "akshare stock_comment_em"
+      schedule: "工作日 16:10"
+    consumers:
+      repos: [quantFinance, quantAnalyzer]
+      apis: ["/market/sentiment-board"]
+      tabs: [sentiment-board]
+    grain: "每个 (ts_code, trade_date) 一条"
+    primary_key: [ts_code, trade_date]
+    date_field: trade_date
+    date_kind: date_string
+    fields:
+      - {name: ts_code, type: string, meaning: 带交易所后缀的代码}
+      - {name: name, type: string, meaning: 名称}
+      - {name: trade_date, type: string, meaning: 交易日 YYYYMMDD}
+      - {name: attention_index, type: number, meaning: 关注指数 0–100}
+      - {name: inst_participation, type: number, meaning: 机构参与度 0–1}
+      - {name: composite_score, type: number, meaning: 东财综合得分}
+      - {name: rank, type: number, meaning: 当前排名}
+      - {name: rank_change_raw, type: number, meaning: 上升（原始值，语义未文档化）}
+      - {name: pct_chg, type: number, unit: "%", meaning: 涨跌幅}
+      - {name: turnover_rate, type: number, unit: "%", meaning: 换手率}
+    indexes:
+      - {fields: [ts_code, trade_date], unique: true}
+      - {fields: [trade_date, attention_index]}
+      - {fields: [trade_date, inst_participation]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "东财聚合指标，不是原始帖子；关注指数不等于看多。"
+      - "盘中返回 T-1；16:10 后取当日。"
+      - "rank_change_raw（上升）语义未文档化，只做原样展示。"
+    reviewed: {by: agent, at: "2026-12-11"}
+
   - key: quant_data.margin_market_daily
     title: 沪深两融汇总
     description: "按交易所汇总的两融余额与融资买入/偿还，市场统计与杠杆情绪的数据源。"
