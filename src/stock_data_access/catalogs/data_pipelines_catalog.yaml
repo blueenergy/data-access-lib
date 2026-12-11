@@ -1556,3 +1556,33 @@ pipelines:
       collection: analysis_tasks
       field: created_at
       field_kind: datetime
+
+  - id: irm_qa_sync
+    label: 投资者互动问答（互动易/上证e互动）
+    job_status_key: irm_qa_sync
+    group: layer0
+    depends_on: []
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "Supercronic 工作日 10:35/15:35/16:35/21:35 → run_irm_qa_sync --lookback-days 3"
+    freshness:
+      database: finance
+      collection: job_status
+      field: completed_at
+      field_kind: datetime
+      filter: { job_type: irm_qa_sync }
+
+  - id: cninfo_announcement_sync
+    label: 全量公告原始层（巨潮）
+    job_status_key: cninfo_announcement_sync
+    group: layer0
+    depends_on: []
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "Supercronic 工作日 16:45/18:45/20:45 + 每日 08:15 --days 3 → run_cninfo_announcement_sync"
+    freshness:
+      database: finance
+      collection: job_status
+      field: completed_at
+      field_kind: datetime
+      filter: { job_type: cninfo_announcement_sync }
