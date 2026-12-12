@@ -1427,6 +1427,45 @@ collections:
       - "rank_change_raw（上升）语义未文档化，只做原样展示。"
     reviewed: {by: agent, at: "2026-12-11"}
 
+  - key: quant_data.corporate_event_gap_daily
+    title: 公告 raw/事件层 gap 日报
+    description: "巨潮原始公告与东财事件层按 (ts_code, title_norm) 的日度匹配报告；只统计不合并，用于发现事件层漏报。"
+    used_for: "公告事件层漏报审计、raw/event 覆盖趋势"
+    domain: ops
+    layer: derived
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_corporate_event_gap_report], kind: repo}
+    producer:
+      pipelines: []
+      source: "quant_data.announcements + quant_data.corporate_announcements"
+      schedule: "工作日 17:10 + 每日 08:20，--days 3"
+    consumers:
+      repos: [quant-data-engine, quantFinance]
+      apis: []
+      tabs: []
+    grain: "每个 ann_date 一条"
+    primary_key: [date]
+    date_field: date
+    date_kind: date_string
+    fields:
+      - {name: date, type: string, meaning: 公告日期 YYYYMMDD}
+      - {name: raw_count, type: number, meaning: 巨潮 raw 公告数}
+      - {name: event_count, type: number, meaning: 东财事件层公告数}
+      - {name: overlap, type: number, meaning: 归一化标题匹配数}
+      - {name: raw_only, type: number, meaning: 仅 raw 有的数量}
+      - {name: event_only, type: number, meaning: 仅事件层有的数量}
+      - {name: match_rate, type: number, meaning: overlap/raw_count}
+      - {name: raw_only_samples, type: array, meaning: 仅 raw 有的样例}
+      - {name: event_only_samples, type: array, meaning: 仅事件层有的样例}
+    indexes:
+      - {fields: [date], unique: true}
+    retention: {kind: rolling, note: "监控数据保留 90 天"}
+    sensitivity: internal
+    caveats:
+      - "只统计不合并；raw_only 多为法律意见书/财务报告，event_only 多为投资者关系记录。"
+      - "title_norm 是匹配键；匹配不到不代表数据错误。"
+    reviewed: {by: agent, at: "2026-12-12"}
+
   - key: quant_data.margin_market_daily
     title: 沪深两融汇总
     description: "按交易所汇总的两融余额与融资买入/偿还，市场统计与杠杆情绪的数据源。"
