@@ -16,7 +16,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11"]
+        # 3.11 is the CI baseline across the repos. One version instead of
+        # two: the extra leg cost minutes and tested a combination nothing
+        # ships. requires-python stays >=3.10 until the last 3.10 consumer
+        # (quant-strategy-manager's image) moves to 3.11.
+        python-version: ["3.11"]
 
     steps:
     - uses: actions/checkout@v4
