@@ -1068,6 +1068,38 @@ pipelines:
         channels: [webhook, data_pulse]
         "on": [repair_failed, still_violated]
 
+  - id: hk_valuation
+    label: 港股估值快照
+    job_status_key: hk_valuation
+    group: layer0
+    depends_on: [hk_basic]
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "Supercronic 工作日 18:30 → daily_market_sync.sh hk_valuation（东财全市场 PE/PB；港股 16:10 收盘后）"
+    freshness:
+      database: quant_data
+      collection: hk_daily_basic
+      field: trade_date
+      field_kind: date_string
+    contract:
+      source: eastmoney
+      storage: { database: quant_data, collection: hk_daily_basic, date_field: trade_date, symbol_field: symbol }
+      window: { start: "20261211", end: rolling }
+      completeness:
+        kind: snapshot
+        min_docs: 1500
+      sla:
+        max_run_lag_days: 3
+        max_data_lag_days: 5
+      on_violation:
+        auto_repair: true
+        repair_task: run_hk_valuation_sync
+        repair_args: []
+        max_repair_window_days: 3
+      alert:
+        channels: [webhook, data_pulse]
+        "on": [repair_failed, still_violated]
+
   - id: us_basic
     label: 美股列表
     job_status_key: us_basic
