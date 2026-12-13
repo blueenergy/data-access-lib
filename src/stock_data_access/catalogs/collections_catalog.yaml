@@ -785,16 +785,16 @@ collections:
 
   - key: quant_data.hk_daily_basic
     title: 港股每日估值快照
-    description: "东财 push2 港股全市场 PE/PB/市值快照；每个交易日一条/股票，用于港股低估值初筛与 PE 升序排序。"
-    used_for: "港股 PE/PB 升序筛选、低估值初筛、PE 历史分位（按日累积）"
+    description: "港股全市场 PE/市值快照（腾讯批量报价为主，东财 fallback）；每个交易日一条/股票，用于港股低估值初筛与 PE 升序排序。"
+    used_for: "港股 PE 升序筛选、低估值初筛、PE 历史分位（按日累积）"
     domain: market
     layer: raw
     status: active
     owner: {repo: quant-data-engine, tasks: [run_hk_valuation_sync], kind: repo}
     producer:
       pipelines: [hk_valuation]
-      source: "eastmoney.push2 HK clist (f2/f3/f9/f12/f14/f20/f21/f23/f115)"
-      schedule: "工作日 18:30（港股收盘后；东财接口串行限速 4s/页）"
+      source: "tencent.qt.gtimg.cn 港股批量报价（主源）+ eastmoney.push2 HK clist（fallback）"
+      schedule: "工作日 18:30（港股收盘后；腾讯 100 只/批，东财串行 8s/页）"
     consumers:
       repos: [quantFinance, wukong-quant-read]
       apis: ["/api/hk-valuation/screen", "/api/hermes-tools/hk/valuation/screen"]
@@ -809,17 +809,17 @@ collections:
       - {name: name, type: string, meaning: 股票名称}
       - {name: close, type: number, unit: 港元, meaning: 收盘价}
       - {name: pct_chg, type: number, unit: "%", meaning: 涨跌幅}
-      - {name: pe, type: number, unit: 倍, meaning: 东财动态 PE}
+      - {name: pe, type: number, unit: 倍, meaning: 源端 PE（腾讯字段39 / 东财 f9）}
       - {name: pe_ttm, type: number, unit: 倍, meaning: PE TTM；缺失时回退动态 PE}
       - {name: pe_ttm_source, type: string, meaning: ttm/dynamic_fallback/missing}
       - {name: pe_ttm_valid, type: bool, meaning: PE>0 且可用于排序}
-      - {name: pb, type: number, unit: 倍, meaning: PB}
+      - {name: pb, type: number, unit: 倍, meaning: PB（仅东财源有值）}
       - {name: total_mv, type: number, unit: 港元, meaning: 总市值}
       - {name: circ_mv, type: number, unit: 港元, meaning: 流通市值}
       - {name: total_mv_currency, type: string, meaning: 市值币种（HKD）}
       - {name: source, type: string, meaning: 数据源标记}
       - {name: fetched_at, type: bson_date, meaning: 抓取时间（UTC naive）}
-    field_source: "eastmoney.push2 clist"
+    field_source: "tencent.qt.gtimg.cn / eastmoney.push2 clist"
     indexes:
       - {fields: [trade_date, ts_code], unique: true}
       - {fields: [trade_date, pe_ttm]}
@@ -828,9 +828,11 @@ collections:
     retention: {kind: permanent, note: "日频快照保留，用于 PE 历史分位；可后续按年归档"}
     sensitivity: internal
     caveats:
-      - "东财 push2 非官方接口，强限流；任务串行 4s/页并指数退避，勿与其他东财任务并发。"
+      - "主源腾讯 qt.gtimg.cn：PE 取字段 39；总市值=字段45（总股本×价），流通市值=字段44（H股股本×价），已与东财 f116/f117 对齐。"
+      - "腾讯源不写 PB（字段 43/72 与东财口径冲突，如中国铁建 0.16 vs 4.15/0.345），pb 为 null；PB 筛选目前只在东财 fallback 源可用。"
+      - "东财 push2 非官方接口，强限流；仅作 fallback，串行 8s/页并指数退避，勿与其他东财任务并发。"
       - "排除 8xxxx 人民币柜台，避免与 HKD 柜台重复计数。"
-      - "PE 为东财口径；负 PE 保留但 pe_ttm_valid=false；PE 缺失时为 null。"
+      - "PE 为源端口径；负 PE 保留但 pe_ttm_valid=false；PE 缺失时为 null。"
       - "市值口径 HKD；港股财报多为 RMB，自己重算 PE 时须统一币种。"
       - "低 PE 不等于买入信号；需叠加流动性/财报质量/治理过滤。"
     links:
