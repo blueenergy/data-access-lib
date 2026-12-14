@@ -212,6 +212,75 @@ pipelines:
       field: trade_date
       field_kind: date_string
 
+  # ── Shenwan industry period bars (derived from sw_daily by resample) ───────
+  # These are NOT fetched per period: daily_market_sync.sh resamples sw_daily
+  # into sw_weekly/sw_monthly with a rolling window (45/120 days).  A machine
+  # outage longer than the window therefore left permanent holes (sw_monthly
+  # once held 48 of 126 months, no 2020 at all), so both get a contract with a
+  # period-aware completeness model: expected units are calendar months/weeks,
+  # not trading days.
+  - id: sw_weekly
+    label: 申万行业指数周线
+    job_status_key: sw_industry_backfill
+    group: layer1
+    depends_on: []
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "daily_market_sync.sh sw_weekly（sw_daily 滚动 45 天 resample）；历史缺口由契约回补"
+    freshness:
+      database: quant_data
+      collection: sw_weekly
+      field: trade_date
+      field_kind: date_string
+    contract:
+      source: derived
+      storage: { database: quant_data, collection: sw_weekly, date_field: trade_date, symbol_field: ts_code }
+      completeness: { kind: calendar_periods, period: weekly }
+      window: { start: "20160715", end: rolling }   # sw_daily 最早交易日
+      sla:
+        max_lag_trading_days: 2     # 周线每交易日由滚动窗口重写，容忍 1 个交易日滞后
+        min_coverage_pct: 99.0
+        min_units: 500              # ≥ ~9.5 年周线；低于此判定历史被截断
+      on_violation:
+        auto_repair: true
+        repair_task: run_sw_industry_backfill
+        repair_args: ["--sync", "weekly", "--start", "{start}", "--end", "{end}"]
+        max_repair_window_days: 100
+      alert:
+        channels: [webhook, data_pulse]
+        "on": [repair_failed, still_violated]
+
+  - id: sw_monthly
+    label: 申万行业指数月线
+    job_status_key: sw_industry_backfill
+    group: layer1
+    depends_on: []
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "daily_market_sync.sh sw_monthly（sw_daily 滚动 120 天 resample）；历史缺口由契约回补"
+    freshness:
+      database: quant_data
+      collection: sw_monthly
+      field: trade_date
+      field_kind: date_string
+    contract:
+      source: derived
+      storage: { database: quant_data, collection: sw_monthly, date_field: trade_date, symbol_field: ts_code }
+      completeness: { kind: calendar_periods, period: monthly }
+      window: { start: "20160715", end: rolling }   # sw_daily 最早交易日
+      sla:
+        max_lag_trading_days: 2
+        min_coverage_pct: 99.0
+        min_units: 120              # ≥ 10 年月线；低于此判定历史被截断
+      on_violation:
+        auto_repair: true
+        repair_task: run_sw_industry_backfill
+        repair_args: ["--sync", "monthly", "--start", "{start}", "--end", "{end}"]
+        max_repair_window_days: 400
+      alert:
+        channels: [webhook, data_pulse]
+        "on": [repair_failed, still_violated]
+
   - id: index_daily
     label: 指数日线
     job_status_key: index_daily
