@@ -621,6 +621,7 @@ collections:
     field_source: "tushare.index_daily"
     indexes:
       - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
@@ -659,6 +660,7 @@ collections:
     field_source: "tushare.index_dailybasic"
     indexes:
       - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
@@ -775,6 +777,7 @@ collections:
     field_source: "tushare.fund_share"
     indexes:
       - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
@@ -873,6 +876,7 @@ collections:
     field_source: "tushare.fut_daily"
     indexes:
       - {fields: [ts_code, trade_date]}
+      - {fields: [trade_date]}
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
@@ -1110,8 +1114,8 @@ collections:
       tabs: [fund-inventory, fund-copywork]
     grain: "每个基金 ts_code 一条（快照）"
     primary_key: [ts_code]
-    date_field: updated_at
-    date_kind: bson_date
+    date_field: null
+    date_kind: none
     fields:
       - {name: ts_code, type: string, meaning: 基金代码}
       - {name: name, type: string, meaning: 基金名称}
@@ -1625,6 +1629,7 @@ collections:
       - {name: total_limitups, type: number, meaning: 累计涨停数}
     indexes:
       - {fields: [industry_name, period, date]}
+      - {fields: [date]}
     retention: {kind: permanent}
     sensitivity: internal
     caveats:
