@@ -491,6 +491,52 @@ collections:
       pipelines: [financial_sync]
     reviewed: {by: agent, at: "2026-12-11"}
 
+  - key: quant_data.financial_mainbz
+    title: 主营构成
+    description: "Tushare fina_mainbz 主营业务构成，按产品(P)/地区(D)/行业(I)三个维度存分部营收、毛利与成本；用于分部收入占比、分部增速与 SOTP。"
+    used_for: "分部收入占比、分部增速、SOTP 输入"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_financial_sync], kind: repo}
+    producer:
+      pipelines: [financial_sync]
+      source: "tushare.fina_mainbz / tushare.fina_mainbz_vip"
+      schedule: "财报季盘后（全市场按报告期，fina_mainbz_vip 分页）"
+    consumers:
+      repos: [quantFinance]
+      apis: ["MCP stock_valuation_metrics"]
+      tabs: [stock-workbench]
+    grain: "每个 (ts_code, end_date, bz_type, bz_item) 一条"
+    primary_key: [ts_code, end_date, bz_type, bz_item]
+    date_field: end_date
+    date_kind: period_end
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: end_date, type: string, meaning: 报告期 YYYYMMDD}
+      - {name: bz_type, type: string, meaning: 拆分维度 P=按产品 / D=按地区 / I=按行业}
+      - {name: bz_item, type: string, meaning: 分部名称}
+      - {name: bz_sales, type: number, unit: 元, meaning: 分部营业收入}
+      - {name: bz_profit, type: number, unit: 元, meaning: 分部毛利}
+      - {name: bz_cost, type: number, unit: 元, meaning: 分部成本}
+      - {name: curr_type, type: string, meaning: 币种}
+      - {name: update_flag, type: string, meaning: 更新标志}
+    field_source: "tushare.fina_mainbz"
+    indexes:
+      - {fields: [ts_code, end_date, bz_type]}
+      - {fields: [ts_code, end_date]}
+      - {fields: [end_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "bz_sales/bz_profit/bz_cost 单位为元（不是万元）。"
+      - "Tushare 同时返回维度合计行（产品/地区/行业）与有小计明细的父行（如『创新业务』与『创新业务：xxx』）；计算占比或加总前须过滤，否则重复计数。"
+      - "集合内无 symbol 字段，按 ts_code 查询；P/D/I 三个维度分开存储，不可跨维度加总。"
+      - "半年报/年报为主要披露期，季报通常稀疏。"
+    links:
+      pipelines: [financial_sync]
+    reviewed: {by: agent, at: "2026-12-19"}
+
   - key: quant_data.supply_chain_edge
     title: 供应链关系边
     description: "年报披露的前五大客户/供应商关系，按侧拆开并去笛卡尔；对手方自身上市代码与股权关联代码分列存储，原始名称保留。"

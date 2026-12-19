@@ -20,7 +20,7 @@ def test_catalog_is_valid():
 
 def test_p0_coverage_and_databases():
     entries = load_collections_catalog()
-    assert 45 <= len(entries) <= 60
+    assert 45 <= len(entries) <= 70
 
     databases = {entry["database"] for entry in entries}
     assert {"quant_data", "quant_realtime", "quant_ml"} <= databases

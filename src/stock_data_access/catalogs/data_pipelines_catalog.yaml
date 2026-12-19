@@ -674,6 +674,7 @@ pipelines:
     run_mode: cron
     schedule_hint: "Supercronic 工作日 18:15 → daily_market_sync.sh financial（季报期外大多空跑，保持 cron 独立）"
     # 仍为一条入库任务；新鲜度在 services/data_monitoring 中按 freshness_sheets 展开为 4 行
+    # （mainbz 以 0630/1231 半年报为主，季报仅零星披露，暂不纳入按 max(end_date) 的覆盖率行）
     freshness:
       database: quant_data
       field: end_date
@@ -715,7 +716,7 @@ pipelines:
       on_violation:
         auto_repair: true
         repair_task: run_financial_sync
-        repair_args: ["--all", "--period-range", "{start}:{end}"]
+        repair_args: ["--all", "--period-range", "{start}:{end}", "--data-types", "income,balance,cashflow,financial_indicator,mainbz"]
         max_repair_window_days: 730   # group up to ~2y of quarter-ends per backfill
       alert:
         channels: [webhook, data_pulse]
