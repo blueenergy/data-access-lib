@@ -537,6 +537,54 @@ collections:
       pipelines: [financial_sync]
     reviewed: {by: agent, at: "2026-12-19"}
 
+  - key: quant_data.financial_dividend
+    title: 分红送股
+    description: "Tushare dividend / dividend_vip 分红送股记录，按公告阶段（div_proc）保留多条生命周期记录；用于 DDM 估值与分红率、分红可持续性分析。"
+    used_for: "DDM 估值、分红率/分红连续性分析"
+    domain: financial
+    layer: raw
+    status: active
+    owner: {repo: quant-data-engine, tasks: [run_dividend_sync, run_financial_sync], kind: repo}
+    producer:
+      pipelines: [financial_sync]
+      source: "tushare.dividend / tushare.dividend_vip"
+      schedule: "每交易日盘后增量（ann_date/ex_date 回看 7 天）；全量回补按股票"
+    consumers:
+      repos: [quantFinance]
+      apis: ["/stock/{symbol}/workbench/valuation"]
+      tabs: [stock-workbench]
+    grain: "每个 (ts_code, end_date, ann_date, div_proc, ex_date) 一条"
+    primary_key: [ts_code, end_date, ann_date, div_proc, ex_date]
+    date_field: end_date
+    date_kind: period_end
+    fields:
+      - {name: ts_code, type: string, meaning: 证券代码}
+      - {name: end_date, type: string, meaning: 分红报告期 YYYYMMDD}
+      - {name: ann_date, type: string, meaning: 公告日期}
+      - {name: div_proc, type: string, meaning: 分红进度（预案/股东大会通过/实施等）}
+      - {name: cash_div, type: number, unit: 元/股, meaning: 每股现金分红（税前）}
+      - {name: cash_div_tax, type: number, unit: 元/股, meaning: 每股现金分红（税后）}
+      - {name: stk_div, type: number, meaning: 每股送转比例}
+      - {name: base_share, type: number, unit: 万股, meaning: 分红基准股本}
+      - {name: record_date, type: string, meaning: 股权登记日}
+      - {name: ex_date, type: string, meaning: 除权除息日}
+      - {name: pay_date, type: string, meaning: 派息日}
+      - {name: imp_ann_date, type: string, meaning: 实施公告日}
+    field_source: "tushare.dividend / tushare.dividend_vip"
+    indexes:
+      - {fields: [ts_code, end_date, div_proc]}
+      - {fields: [ts_code, ex_date]}
+      - {fields: [ann_date]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "同一 (ts_code, end_date) 有多条不同 div_proc 的生命周期记录；DDM 只使用 div_proc 含『实施』且有正现金分红的行。"
+      - "cash_div/cash_div_tax 为每股分红（元/股），base_share 单位为万股；total_cash_dividend_wan = cash_div_tax * base_share（万元）由下游计算。"
+      - "集合内无 symbol 字段，按 ts_code 查询；包含在市与退市股票（list_status L/D/P）。"
+    links:
+      pipelines: [financial_sync]
+    reviewed: {by: agent, at: "2026-12-19"}
+
   - key: quant_data.supply_chain_edge
     title: 供应链关系边
     description: "年报披露的前五大客户/供应商关系，按侧拆开并去笛卡尔；对手方自身上市代码与股权关联代码分列存储，原始名称保留。"
