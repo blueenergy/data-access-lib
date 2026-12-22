@@ -24,7 +24,7 @@ databases:
   - key: quant_data
     title: 外部行情主库
     purpose: "Tushare / QMT 采集的行情、财务、指数、ETF、基金、板块与研究特征主库。"
-    writer_repos: [quant-data-engine, quant-model-platform]
+    writer_repos: [quant-data-engine, quant-model-platform, quant-kb-ingest]
     reader_repos: [quantFinance, data-access-lib, quant-scorer, quant-portfolio, quant-model-platform]
     sensitivity: internal
   - key: quant_realtime
@@ -584,6 +584,60 @@ collections:
     links:
       pipelines: [financial_sync]
     reviewed: {by: agent, at: "2026-12-19"}
+
+  - key: quant_data.research_facts
+    title: 投研结构化事实
+    description: "从年报/季报/研报/公告抽取并经证据校验的财务与预测事实；单位归一为元/%/元每股，带 page/quote 原文证据与 review_status。"
+    used_for: "跨源对比、预测完成度、口径差异分析（quant-api /api/kb/compare）"
+    domain: financial
+    layer: derived
+    status: active
+    owner: {repo: quant-kb-ingest, tasks: [kb_ingest_worker], kind: repo}
+    producer:
+      pipelines: [kb_facts_extract]
+      source: "WeKnora + Tushare"
+      schedule: "文档入库后增量"
+    consumers:
+      repos: [quantFinance, data-access-lib]
+      tabs: [investment-research-kb]
+    grain: "每个 (doc_id, ts_code, period, period_basis, metric, caliber) 一条"
+    primary_key: [fact_id]
+    date_field: period
+    date_kind: period_end
+    fields:
+      - {name: fact_id, type: string, meaning: 确定性事实 ID}
+      - {name: doc_id, type: string, meaning: 来源文档 ID}
+      - {name: knowledge_id, type: string, meaning: WeKnora knowledge id}
+      - {name: chunk_id, type: string, meaning: WeKnora chunk id}
+      - {name: page, type: number, meaning: 页码}
+      - {name: source_type, type: string, meaning: 文档类型}
+      - {name: ts_code, type: string, meaning: 证券代码（带交易所后缀）}
+      - {name: company, type: string, meaning: 公司名}
+      - {name: period, type: string, meaning: 报告期 YYYYMMDD}
+      - {name: period_basis, type: string, meaning: "actual|preliminary|forecast|guidance|restated|unknown"}
+      - {name: metric, type: string, meaning: 规范化指标名（见 research_fact_metrics.yaml）}
+      - {name: caliber, type: string, meaning: 口径}
+      - {name: value_raw, type: string, meaning: 原文数值}
+      - {name: unit_raw, type: string, meaning: 原文单位}
+      - {name: value_num, type: string, meaning: 归一化十进制字符串}
+      - {name: value_cny, type: string, meaning: 金额（元）}
+      - {name: value_pct, type: string, meaning: 百分比（百分点）}
+      - {name: value_low, type: string, meaning: 区间下限}
+      - {name: value_high, type: string, meaning: 区间上限}
+      - {name: quote, type: string, meaning: 原文证据}
+      - {name: confidence, type: number, meaning: 置信度 0-1}
+      - {name: review_status, type: string, meaning: "auto|needs_review|approved|rejected"}
+    field_source: "quant-kb-ingest"
+    indexes:
+      - {fields: [fact_id], unique: true}
+      - {fields: [ts_code, period, metric]}
+      - {fields: [doc_id, page]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "所有自动采用事实必须带 page+quote 且数值经原文校验；低置信度标 needs_review。"
+      - "不可等价口径不得静默合并；diff 引擎显式输出 caliber_mismatch / unit_mismatch。"
+    reviewed: {by: agent, at: "2026-12-23"}
 
   - key: quant_data.supply_chain_edge
     title: 供应链关系边

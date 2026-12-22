@@ -1,0 +1,223 @@
+# Research fact metric registry (P1-C).
+#
+# Defines the closed vocabulary for structured research facts extracted from
+# annual/quarterly reports, research reports, announcements/forecasts, and
+# mapped from Tushare.  Fact extraction and the deterministic diff engine must
+# use these canonical metric names/units; aliases are matched exactly after
+# NFKC + whitespace/punctuation normalization (longest alias first).
+#
+# unit:
+#   CNY            monetary amount, normalized to yuan (value_cny)
+#   CNY_PER_SHARE  per-share amount in yuan
+#   PERCENT        percentage points (12.5 means 12.5%)
+#   TIMES          multiple (PE etc.)
+#   TEXT           non-numeric (rating etc.)
+#
+# tushare_field: field in quant_data.financial_income etc.; null when no
+# single-field mapping exists (do not guess).
+
+schema_version: 1
+registry: research-fact-metrics
+updated: "2026-12-23"
+description: "Canonical metric names, aliases, units and Tushare field mappings for research_facts."
+
+metrics:
+  revenue:
+    display_name: 营业收入
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: revenue
+    tushare_statement: income
+    aliases: [营业收入, 营收, "营业收入(元)", "营业收入（元）", "Revenue"]
+
+  total_revenue:
+    display_name: 营业总收入
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: total_revenue
+    tushare_statement: income
+    aliases: [营业总收入, 总营业收入, "营业总收入(元)", "Total Revenue"]
+
+  operating_profit:
+    display_name: 营业利润
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: operate_profit
+    tushare_statement: income
+    aliases: [营业利润, "营业利润(元)"]
+
+  net_profit:
+    display_name: 净利润
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: n_income
+    tushare_statement: income
+    aliases: [净利润, "净利润(元)", "Net Profit"]
+
+  net_profit_attr_p:
+    display_name: 归母净利润
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: n_income_attr_p
+    tushare_statement: income
+    aliases:
+      - 归母净利润
+      - 归母净利
+      - 归属于上市公司股东的净利润
+      - 归属于母公司股东的净利润
+      - 归属于母公司所有者的净利润
+      - "Net profit attributable to shareholders"
+
+  net_profit_excl_nonrecurring:
+    display_name: 扣非归母净利润
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases:
+      - 扣非归母净利润
+      - 扣非净利润
+      - 扣除非经常性损益后的净利润
+      - 归属于上市公司股东的扣除非经常性损益的净利润
+      - 扣除非经常性损益后归属于母公司股东的净利润
+
+  basic_eps:
+    display_name: 基本每股收益
+    unit: CNY_PER_SHARE
+    value_type: numeric
+    comparable: true
+    tushare_field: basic_eps
+    tushare_statement: income
+    aliases: [基本每股收益, "基本每股收益(元/股)", EPS, "基本EPS", "Basic EPS"]
+
+  diluted_eps:
+    display_name: 稀释每股收益
+    unit: CNY_PER_SHARE
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [稀释每股收益, 摊薄每股收益, 摊薄EPS, "Diluted EPS"]
+
+  revenue_yoy:
+    display_name: 营业收入同比
+    unit: PERCENT
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [营业收入同比, 营业收入同比增长, 营收同比]
+
+  net_profit_attr_p_yoy:
+    display_name: 归母净利润同比
+    unit: PERCENT
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [归母净利润同比, 归母净利润同比增长, 归母净利同比]
+
+  net_interest_margin:
+    display_name: 净息差
+    unit: PERCENT
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [净息差, 净利息收益率, 净利息边际, NIM]
+
+  nonperforming_loan_ratio:
+    display_name: 不良贷款率
+    unit: PERCENT
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [不良贷款率, 不良率, 不良贷款比率]
+
+  provision_coverage:
+    display_name: 拨备覆盖率
+    unit: PERCENT
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [拨备覆盖率]
+
+  gross_margin:
+    display_name: 毛利率
+    unit: PERCENT
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [毛利率, 销售毛利率]
+
+  roe:
+    display_name: 净资产收益率
+    unit: PERCENT
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [净资产收益率, 加权平均净资产收益率, ROE]
+
+  research_expense:
+    display_name: 研发费用
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [研发费用, 研发投入]
+
+  operating_cash_flow_net:
+    display_name: 经营活动产生的现金流量净额
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: cashflow
+    aliases: [经营活动产生的现金流量净额, 经营现金流净额, 经营现金流]
+
+  net_profit_operating:
+    display_name: 归母营运利润
+    unit: CNY
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [归母营运利润, 归属于母公司股东的营运利润]
+
+  target_price:
+    display_name: 目标价
+    unit: CNY_PER_SHARE
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [目标价, 目标价格, 目标股价, "Target price"]
+
+  pe_ratio:
+    display_name: 市盈率
+    unit: TIMES
+    value_type: numeric
+    comparable: true
+    tushare_field: null
+    tushare_statement: null
+    aliases: [市盈率, PE, "P/E"]
+
+  rating:
+    display_name: 投资评级
+    unit: TEXT
+    value_type: text
+    comparable: false
+    tushare_field: null
+    tushare_statement: null
+    aliases: [投资评级, 评级]
