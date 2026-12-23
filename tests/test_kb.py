@@ -11,6 +11,7 @@ from stock_data_access.kb import (
     match_document_metadata,
     normalize_code,
     normalize_date_key,
+    public_document,
     validate_filters,
 )
 
@@ -110,3 +111,12 @@ def test_knowledge_id_lookup_handles_multiple_ids_per_doc():
     lookup = build_knowledge_id_lookup(DOCS)
     assert lookup["k-a02-table"]["doc_id"] == "A02"
     assert lookup["k-b12"]["doc_id"] == "B12"
+
+
+def test_public_document_exposes_status_without_internal_fields():
+    doc = dict(DOC_A, status="active", kb_id="internal-kb", acl="public")
+    out = public_document(doc)
+    assert out["status"] == "active"
+    assert out["doc_id"] == "A01"
+    assert "kb_id" not in out
+    assert "acl" not in out

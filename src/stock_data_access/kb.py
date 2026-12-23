@@ -247,6 +247,7 @@ def public_document(doc: Mapping[str, Any]) -> Dict[str, Any]:
         "license",
         "page_count",
         "is_scanned",
+        "status",
         "parse_status",
         "summary_status",
         "preprocessing",
