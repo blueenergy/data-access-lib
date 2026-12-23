@@ -58,6 +58,8 @@ def test_normalize_metric_aliases_and_punctuation():
     assert normalize_metric("营业收入") == "revenue"
     assert normalize_metric(" 归母净利润 ") == "net_profit_attr_p"
     assert normalize_metric("归属于上市公司股东的净利润") == "net_profit_attr_p"
+    assert normalize_metric("归属母公司净利润") == "net_profit_attr_p"
+    assert normalize_metric("归属于母公司净利润") == "net_profit_attr_p"
     assert normalize_metric("EPS") == "basic_eps"
     assert normalize_metric("净利息收益率") == "net_interest_margin"
     assert normalize_metric("unknown_metric") is None

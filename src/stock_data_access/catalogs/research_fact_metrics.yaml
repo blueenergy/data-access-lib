@@ -71,6 +71,10 @@ metrics:
       - 归属于上市公司股东的净利润
       - 归属于母公司股东的净利润
       - 归属于母公司所有者的净利润
+      - 归属于母公司净利润
+      - 归属母公司净利润
+      - 归属母公司股东的净利润
+      - 归属母公司股东净利润
       - "Net profit attributable to shareholders"
 
   net_profit_excl_nonrecurring:
