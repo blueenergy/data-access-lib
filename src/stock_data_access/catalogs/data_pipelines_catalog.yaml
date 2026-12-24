@@ -1688,3 +1688,31 @@ pipelines:
       field: completed_at
       field_kind: datetime
       filter: { job_type: cninfo_announcement_sync }
+
+  - id: concept_follow_predictions
+    label: 概念跟涨 T+1 预测
+    job_status_key: concept_follow_prediction
+    group: layer2
+    depends_on: [stock_daily]
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "quantFinance scheduler 工作日 15:20 → concept_follow_prediction_task（T 日盘中概念树 + 全成员 + 收盘特征）"
+    freshness:
+      database: quant_data
+      collection: concept_follow_predictions
+      field: pred_date
+      field_kind: date_string
+
+  - id: concept_follow_validation
+    label: 概念跟涨 T+1 验证
+    job_status_key: concept_follow_validation
+    group: layer2
+    depends_on: [concept_follow_predictions, stock_daily]
+    trigger_on_complete: false
+    run_mode: cron
+    schedule_hint: "quantFinance scheduler 工作日 20:30 → concept_follow_validation_task（等 T+1 Tushare EOD 行情就绪）"
+    freshness:
+      database: quant_data
+      collection: concept_follow_validation
+      field: pred_date
+      field_kind: date_string

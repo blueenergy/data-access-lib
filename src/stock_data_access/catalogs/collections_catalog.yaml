@@ -2655,3 +2655,88 @@ collections:
       - "心跳超过阈值即视为不在线。"
     links: {}
     reviewed: {by: agent, at: "2026-12-11"}
+
+  - key: quant_data.concept_follow_predictions
+    title: 概念跟涨 T+1 预测
+    description: "基于 T 日盘中概念热度树（叶子概念全部可交易成员并集）生成 T+1 跟涨潜力排名；预测在 T 日盘后冻结，不随行情回写。"
+    used_for: "概念跟涨 T+1 预测页面、规则基线稳定性评估"
+    domain: sector
+    layer: derived
+    status: active
+    owner: {repo: quantFinance, tasks: [concept_follow_prediction_task], kind: repo}
+    producer:
+      pipelines: [concept_follow_predictions]
+      source: "quant_data.hot_topic_tree(concept_intraday) + quant_data.concept_board_intraday + quant_data.volume_price + Tushare dc_member"
+      schedule: "工作日 15:20 (quantFinance scheduler)"
+    consumers:
+      repos: [quantFinance]
+      apis: ["/api/concept-follow/panel"]
+      tabs: [concept-follow]
+    grain: "每个 (pred_date, rule_version) 一条；candidates 为当日入选叶子概念全量可交易成员并集，一只股票一行"
+    primary_key: [pred_date, rule_version]
+    date_field: pred_date
+    date_kind: date_string
+    fields:
+      - {name: pred_date, type: string, meaning: 预测日 T (YYYYMMDD)}
+      - {name: rule_version, type: string, meaning: 预注册规则版本}
+      - {name: horizon, type: string, meaning: 目标周期，固定 t1_open_to_close}
+      - {name: source_mode, type: string, meaning: 来源热度树口径}
+      - {name: generated_at, type: date, meaning: 生成时间（T 日盘后冻结）}
+      - {name: concepts, type: array, meaning: 入选叶子概念、成员数与热度概况}
+      - {name: candidate_count, type: number, meaning: 候选数}
+      - {name: excluded, type: object, meaning: ST/无价/停牌剔除计数}
+      - {name: score_rules, type: object, meaning: 评分公式说明}
+      - {name: candidates, type: array, meaning: 排名、评分分项、特征、主概念与可解释理由}
+    indexes:
+      - {fields: [pred_date, rule_version]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "规则基线 v1，权重未经样本外调参；页面不得表述为交易信号。"
+      - "候选池是全概念成员，不是只挑核心票；ST/停牌/无 T 日价格剔除。"
+      - "预测文档生成后只读；验证结果另存 concept_follow_validation。"
+      - "T 日行情优先 tushare，盘后时刻可能仍是 miniqmt 收盘价，只用于当日特征。"
+    links: {pipelines: [concept_follow_predictions]}
+    reviewed: {by: agent, at: "2026-12-24"}
+
+  - key: quant_data.concept_follow_validation
+    title: 概念跟涨 T+1 验证
+    description: "按 T+1 开盘买入、收盘卖出结算 concept_follow_predictions；计算相对同概念成员等权与全市场等权的超额、Top-K 与分数分组统计。"
+    used_for: "概念跟涨规则历史可靠性展示、样本量/优势监测"
+    domain: sector
+    layer: derived
+    status: active
+    owner: {repo: quantFinance, tasks: [concept_follow_validation_task], kind: repo}
+    producer:
+      pipelines: [concept_follow_validation]
+      source: "quant_data.concept_follow_predictions + quant_data.volume_price(source=tushare)"
+      schedule: "工作日 20:30 扫描未验证预测 (quantFinance scheduler)"
+    consumers:
+      repos: [quantFinance]
+      apis: ["/api/concept-follow/panel", "/api/concept-follow/reliability"]
+      tabs: [concept-follow]
+    grain: "每个 (pred_date, rule_version) 一条，T+1 Tushare EOD 行情就绪后生成"
+    primary_key: [pred_date, rule_version]
+    date_field: pred_date
+    date_kind: date_string
+    fields:
+      - {name: pred_date, type: string, meaning: 预测日 T}
+      - {name: target_date, type: string, meaning: 验证交易日 T+1}
+      - {name: rule_version, type: string, meaning: 规则版本}
+      - {name: status, type: string, meaning: complete}
+      - {name: evaluated_at, type: date, meaning: 结算时间}
+      - {name: price_source, type: string, meaning: 行情来源}
+      - {name: price_count, type: number, meaning: 当日 Tushare 行情行数}
+      - {name: market_avg_pct, type: number, meaning: 全市场开盘->收盘等权均值}
+      - {name: aggregate, type: object, meaning: 候选池、Top-K、分数分组与超额统计}
+      - {name: outcomes, type: array, meaning: 逐候选 T+1 开收价、收益、概念/市场超额}
+    indexes:
+      - {fields: [pred_date, rule_version]}
+    retention: {kind: permanent}
+    sensitivity: internal
+    caveats:
+      - "只在 Tushare EOD 行情达到最小行数后结算；miniqmt 盘中行不会用于验证。"
+      - "概念等权基准为叶子概念可交易成员并集内同概念成员均值；全市场基准为全 Tushare EOD 股票等权均值。"
+      - "样本少于 20 个交易日只做观察；历史统计不代表未来。"
+    links: {pipelines: [concept_follow_validation]}
+    reviewed: {by: agent, at: "2026-12-24"}
